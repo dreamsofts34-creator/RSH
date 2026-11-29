@@ -467,17 +467,17 @@ fn write_reports(out_dir: &Path, report: &RunReport, wall: Duration) {
          but were never processed by the engine are reported separately\n\
          as `coalesced` (never hidden) — a \"0% loss\" line is only honest next to its\n\
          `coalesced` number, which every per-scenario line below carries. `jitterP99` is\n\
-         PC-RECEIVE inter-arrival jitter (wall-clock arrival spacing vs 5000 us — the plan\n\
+         PC-RECEIVE inter-arrival jitter (wall-clock arrival spacing vs 4000 us — the plan\n\
          SLO's basis); the engine's board-timestamp jitter is `engineJitterP99`\n\
          (asserted ≤ 1000 us on soak / long-soak against the real target, not\n\
          informational-only). Ping raw samples are in `results.json` (`e2e_samples_us`)\n\
          with max / second-max / over-SLO count and a bootstrap 95% CI for the p99.\n\
-         The wheel emits at 196 Hz by default — a DOCUMENTED HARNESS LIMITATION (H-2):\n\
-         at exactly 200 Hz the OLD latest-wins drain coalesced ~3–14% of frames\n\
-         by phase drift; the Round 2 multi-frame drain processes every frame
-         (deep-scan gate: emit-200hz recorded 0% coalesced at 200 Hz). The soak
-         still emits at 196 Hz by design, and the true 200 Hz\n\
-         coalescing rate is measured by the `emit-200hz` scenario instead.\n\
+         The wheel emits at 245 Hz by default — a DOCUMENTED HARNESS LIMITATION (H-2):\n\
+         at exactly 250 Hz the OLD latest-wins drain coalesced ~3–14% of frames\n\
+         by phase drift; the Round 2 multi-frame drain processes every frame\n\
+         (deep-scan gate: emit-250hz recorded 0% coalesced at 250 Hz). The soak\n\
+         still emits at 245 Hz by design, and the true 250 Hz\n\
+         coalescing rate is measured by the `emit-250hz` scenario instead.\n\
          Startup ≤ 1200 ms SLO: UNMEASURED in this rig (M-5 — a Tauri window launch\n\
          cannot be measured in-process; see the Windows/human gates below).\n\n",
     );

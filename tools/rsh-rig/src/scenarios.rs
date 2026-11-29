@@ -1,5 +1,5 @@
-//! Scenario registry — the 26 C# rig scenarios plus `emit-200hz`
-//! (H-2, the 200 Hz coalescing probe) plus the 7 connect-play
+//! Scenario registry — the 26 C# rig scenarios plus `emit-250hz`
+//! (H-2, the 250 Hz coalescing probe) plus the 7 connect-play
 //! scenarios (`connect-open-ap`, `connect-password-set`,
 //! `connect-password-reconnect`, `connect-key-reset-open`,
 //! `connect-usb`, `connect-migration-402-403`,
@@ -167,7 +167,7 @@ pub fn registry() -> Vec<Scenario> {
     vec![
         Scenario {
             id: "soak",
-            description: "Clean 60 s / 10 min soak at 196 Hz emit (documented harness limitation — see emit-200hz).",
+            description: "Clean 60 s / 10 min soak at 245 Hz emit (documented harness limitation — see emit-250hz).",
             durations: (60, 600, 600),
             wheel: WheelConfig {
                 kind: WheelKind::Soak,
@@ -185,9 +185,9 @@ pub fn registry() -> Vec<Scenario> {
                     "coalescedPercent",
                     "<=",
                     0.5,
-                    "H-1: at 196 Hz emit the engine's multi-frame drain must process every arrived frame; coalesced stays <= 0.5% of arrived frames. The 200 Hz rate is measured by emit-200hz, not here.",
+                    "H-1: at 245 Hz emit the engine's multi-frame drain must process every arrived frame; coalesced stays <= 0.5% of arrived frames. The 250 Hz rate is measured by emit-250hz, not here.",
                 ),
-                num("currentRatePerSecond", ">=", 195.0, "SLO: ~200 pps"),
+                num("currentRatePerSecond", ">=", 240.0, "SLO: ~250 pps"),
                 num(
                     "tickJitterP99Us",
                     "<=",
@@ -198,7 +198,7 @@ pub fn registry() -> Vec<Scenario> {
                     "engineTickJitterP99Us",
                     "<=",
                     1000.0,
-                    "H-3: engine board-timestamp jitter p99 against the REAL 1000 us target (asserted, not informational-only). The sample is |board-ts delta - 5000 us| (engine.rs inter_arrival_jitter_us), so a p99 of ~5001 us is the DOUBLE-STEP signature: two wheel emits (~5100 us apart) landing in one engine tick after a delayed tokio timer fires, delta ~10001 us. On a quiet host the wheel's 5100 us spacing means <= 1 frame per 5000 us engine tick and p99 ~= 100 us; under host load the timer bursts and ~1% double-steps pin the 256-sample ring's p99 at ~5001. Do NOT weaken this bound to pass under load — the gate phase re-runs it on a quiet host.",
+                    "H-3: engine board-timestamp jitter p99 against the REAL 1000 us target (asserted, not informational-only). The sample is |board-ts delta - 4000 us| (engine.rs inter_arrival_jitter_us, 250 Hz board, v2.0.22 C2), so a p99 of ~4001 us is the DOUBLE-STEP signature: two wheel emits (~4080 us apart) landing in one engine tick after a delayed tokio timer fires, delta ~8001 us. On a quiet host the wheel's 4080 us spacing means p99 ~= 1 us; under host load the timer bursts and ~1% double-steps pin the 256-sample ring's p99 at ~4001. Do NOT weaken this bound to pass under load — the gate phase re-runs it on a quiet host.",
                 ),
                 num(
                     "outputLatencyP99Us",
@@ -221,23 +221,23 @@ pub fn registry() -> Vec<Scenario> {
             ],
         },
         Scenario {
-            id: "emit-200hz",
-            description: "200 Hz emit probe: the REAL coalescing rate at the true tick rate (record-only).",
+            id: "emit-250hz",
+            description: "250 Hz emit probe: the REAL coalescing rate at the true tick rate (record-only).",
             durations: (20, 30, 30),
             wheel: WheelConfig {
                 kind: WheelKind::Soak,
-                // True 200 Hz emit (H-2): the wheel ticks at exactly
-                // the engine's 200 Hz. The OLD latest-wins drain
+                // True 250 Hz emit (H-2): the wheel ticks at exactly
+                // the board's 250 Hz (v2.0.22 C2). The OLD latest-wins drain
                 // coalesced a visible share of frames by phase drift;
                 // the Round 2 multi-frame drain processes every frame
-                // (deep-scan gate: coalesced 0% at 200 Hz). This
+                // (deep-scan gate: coalesced 0% at 250 Hz). This
                 // scenario RECORDS that rate — it carries NO
                 // coalescedPercent / lossPercent /
-                // engineTickJitterP99Us assertions, because at 200 Hz
-                // those were expected to exceed the 196 Hz SLOs under
+                // engineTickJitterP99Us assertions, because at 250 Hz
+                // those were expected to exceed the 245 Hz SLOs under
                 // the old drain. Its job is to make the real number
                 // visible, not to pass.
-                tick_interval_us: 5000,
+                tick_interval_us: 4000,
                 ..WheelConfig::default()
             },
             harness: HarnessConfig::default(),
@@ -246,13 +246,13 @@ pub fn registry() -> Vec<Scenario> {
                     "validPackets",
                     ">",
                     1000.0,
-                    "Valid flow continues at 200 Hz emit",
+                    "Valid flow continues at 250 Hz emit",
                 ),
                 num(
                     "engineTicks",
                     ">=",
                     3000.0,
-                    "Engine kept ticking at 200 Hz emit (20 s x 200 = 4000, 25% margin)",
+                    "Engine kept ticking at 250 Hz emit (20 s x 200 = 4000, 25% margin)",
                 ),
                 ctrl_accepted(),
                 stop_ok(),
@@ -427,8 +427,8 @@ pub fn registry() -> Vec<Scenario> {
                 num(
                     "blackoutExpectedFrames",
                     "<=",
-                    750.0,
-                    "H-5: the 3 s silence costs ~600 frames at the nominal 200 Hz emit rate (750 = 600 + 25% margin), reported separately from lossPercent.",
+                    920.0,
+                    "H-5: the 3 s silence costs ~735 frames at the nominal 245 Hz emit rate (920 = 735 + 25% margin), reported separately from lossPercent.",
                 ),
                 num(
                     "silenceMaxMs",
@@ -601,8 +601,8 @@ pub fn registry() -> Vec<Scenario> {
                 num(
                     "blackoutExpectedFrames",
                     "<=",
-                    500.0,
-                    "H-5: the 2 s reboot silence costs ~400 frames at the nominal 200 Hz emit rate (500 = 400 + 25% margin). The reboot rebaselines the sequence, so this blackout does NOT count as transport loss — this number is where it is visible.",
+                    615.0,
+                    "H-5: the 2 s reboot silence costs ~490 frames at the nominal 245 Hz emit rate (615 = 490 + 25% margin). The reboot rebaselines the sequence, so this blackout does NOT count as transport loss — this number is where it is visible.",
                 ),
                 num(
                     "silenceMaxMs",
@@ -651,8 +651,8 @@ pub fn registry() -> Vec<Scenario> {
                 num(
                     "blackoutExpectedFrames",
                     "<=",
-                    1100.0,
-                    "H-5: the 5 s drop costs ~1000 frames at the nominal 200 Hz emit rate (1100 = 1000 + 10% margin), reported separately from lossPercent.",
+                    1350.0,
+                    "H-5: the 5 s drop costs ~1225 frames at the nominal 245 Hz emit rate (1350 = 1225 + 10% margin), reported separately from lossPercent.",
                 ),
                 num(
                     "silenceMaxMs",
@@ -757,9 +757,9 @@ pub fn registry() -> Vec<Scenario> {
                     "coalescedPercent",
                     "<=",
                     0.5,
-                    "H-1: at 196 Hz emit the engine's multi-frame drain must process every arrived frame; coalesced stays <= 0.5% of arrived frames (same rule as soak).",
+                    "H-1: at 245 Hz emit the engine's multi-frame drain must process every arrived frame; coalesced stays <= 0.5% of arrived frames (same rule as soak).",
                 ),
-                num("currentRatePerSecond", ">=", 195.0, "SLO: ~200 pps"),
+                num("currentRatePerSecond", ">=", 240.0, "SLO: ~250 pps"),
                 num(
                     "engineTickJitterP99Us",
                     "<=",

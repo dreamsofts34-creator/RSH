@@ -485,10 +485,18 @@ fn default_gear_down_button() -> u32 {
     2
 }
 
+/// Profile-global pedal press ramp in ms, for modules with no
+/// per-module ramp. Stays 150 ms: the store validates the global
+/// as 10..=2000 ms (0 = instant is not a legal global), and the
+/// global only ever feeds modules WITHOUT a ramp (steering /
+/// shifter / horn) — every pedal carries its own per-module ramp
+/// via `get_tuning`, so the global never slows a pedal.
 fn default_pedal_press_ms() -> f64 {
     150.0
 }
 
+/// Profile-global pedal release ramp in ms (see above: 10..=2000
+/// validated, fallback for ramp-less modules only).
 fn default_pedal_release_ms() -> f64 {
     100.0
 }

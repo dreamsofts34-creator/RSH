@@ -5,11 +5,13 @@
 //!
 //! * HELO (PC → board, port 4210) every second — the 1 Hz keep-alive;
 //! * stream (board → PC, port 4211) — `"RSH2"` frames for the engine's
-//!   [`PacketSource`], plus `"RSHR"` HELLO replies and `0xA6` status
-//!   packets, demuxed by magic;
+//!   [`PacketSource`], plus `"RSHR"` HELLO replies, `"RSHN"` ping
+//!   replies (v2.0.22 C5 — the board answers on the stream socket's
+//!   port) and `0xA6` status packets, demuxed by magic;
 //! * control (PC ↔ board, port 4212) — raw `"RSHC"` frames for the
 //!   [`ControlTransport`] trait (CRC verification lives in the control
-//!   client, not here).
+//!   client, not here), plus `"RSHN"` ping requests (same port — the
+//!   board's control demux routes them to the ping handler).
 //!
 //! The socket is a `std` socket, not `tokio::net::UdpSocket`: the
 //! workspace tokio pin does not enable the `net` feature, and this crate
@@ -41,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use rsh_engine::engine::PacketSource;
 use rsh_protocol::{
-    DatagramKind, HelloReply, HeloRequest, StatusPacket, StreamError, StreamFrame,
+    DatagramKind, HelloReply, HeloRequest, PingFrame, StatusPacket, StreamError, StreamFrame,
     classify_datagram,
 };
 use tokio::sync::mpsc;
@@ -69,6 +71,9 @@ const CONTROL_CHANNEL_CAPACITY: usize = 16;
 const HELLO_CHANNEL_CAPACITY: usize = 8;
 /// Status-packet channel capacity.
 const STATUS_CHANNEL_CAPACITY: usize = 16;
+/// Ping-reply channel capacity (1 Hz; the forwarder drains it after
+/// every stream frame, so 8 is generous — mirrors serial).
+const PING_CHANNEL_CAPACITY: usize = 8;
 /// Reader-thread `recv` timeout: how promptly shutdown is noticed.
 const READER_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 /// HELO-thread sleep granularity while waiting for the next HELO.
@@ -103,6 +108,8 @@ struct AtomicCounters {
     hello_received: AtomicU64,
     /// Status packets parsed and handed to the status channel.
     status_received: AtomicU64,
+    /// Ping replies parsed and handed to the ping channel (v2.0.22 C5).
+    ping_received: AtomicU64,
     /// Reader-thread panics caught by the `catch_unwind` guard (M6:
     /// a panicking reader must be visible in `counters()`, not silent).
     reader_panics: AtomicU64,
@@ -128,6 +135,7 @@ impl AtomicCounters {
             control_received: load(&self.control_received),
             hello_received: load(&self.hello_received),
             status_received: load(&self.status_received),
+            ping_received: load(&self.ping_received),
             reader_panics: load(&self.reader_panics),
             helo_panics: load(&self.helo_panics),
         }
@@ -163,6 +171,8 @@ pub struct UdpCounters {
     pub hello_received: u64,
     /// Status packets parsed and handed to the status channel.
     pub status_received: u64,
+    /// Ping replies parsed and handed to the ping channel (v2.0.22 C5).
+    pub ping_received: u64,
     /// Reader-thread panics caught by the `catch_unwind` guard (M6).
     pub reader_panics: u64,
     /// HELO-thread panics caught by the `catch_unwind` guard (M6).
@@ -222,6 +232,8 @@ struct DemuxSenders {
     hello: mpsc::Sender<HelloReply>,
     /// Decoded status packets.
     status: mpsc::Sender<StatusPacket>,
+    /// Decoded ping replies (v2.0.22 C5).
+    ping: mpsc::Sender<PingFrame>,
 }
 
 /// UDP transport: HELO sender, stream receiver, control client (C1).
@@ -244,6 +256,8 @@ pub struct UdpTransport {
     hello_rx: mpsc::Receiver<HelloReply>,
     /// Status packets, in arrival order.
     status_rx: mpsc::Receiver<StatusPacket>,
+    /// Ping replies, in arrival order (v2.0.22 C5).
+    ping_rx: mpsc::Receiver<PingFrame>,
     /// Live counters (shared with the reader/HELO threads).
     counters: Arc<AtomicCounters>,
     /// Set by [`Self::shutdown`] / [`Drop`]; the threads exit promptly.
@@ -372,11 +386,13 @@ impl UdpTransport {
         let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let (hello_tx, hello_rx) = mpsc::channel(HELLO_CHANNEL_CAPACITY);
         let (status_tx, status_rx) = mpsc::channel(STATUS_CHANNEL_CAPACITY);
+        let (ping_tx, ping_rx) = mpsc::channel(PING_CHANNEL_CAPACITY);
         let senders = DemuxSenders {
             frame: frame_tx,
             control: control_tx,
             hello: hello_tx,
             status: status_tx,
+            ping: ping_tx,
         };
         let mut reader_handle = None;
         spawn_reader(
@@ -419,6 +435,7 @@ impl UdpTransport {
             control_rx,
             hello_rx,
             status_rx,
+            ping_rx,
             counters,
             shutdown,
             reader_handle,
@@ -550,6 +567,32 @@ impl UdpTransport {
     /// is shut down.
     pub fn next_status(&mut self) -> impl Future<Output = Option<StatusPacket>> + Send {
         self.status_rx.recv()
+    }
+
+    /// Send one ping request to the board's control port (v2.0.22 C5):
+    /// the board's control demux routes `"RSHN"` to its ping handler
+    /// and answers on this socket's port. The ping client drives this;
+    /// the reply arrives on [`Self::next_ping`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Io`] when the datagram cannot be sent.
+    pub async fn send_ping(&mut self, frame: &PingFrame) -> Result<(), TransportError> {
+        self.send_control(&frame.encode()).await
+    }
+
+    /// Await the next ping reply. Returns [`None`] once the transport
+    /// is shut down.
+    pub fn next_ping(&mut self) -> impl Future<Output = Option<PingFrame>> + Send {
+        self.ping_rx.recv()
+    }
+
+    /// Non-blocking drain of one queued ping reply (v2.0.22 C5): the
+    /// forwarder's frame loop drains this after every stream frame —
+    /// same shape as the status pump — so replies reach the engine's
+    /// ping tracker instead of sitting in this channel.
+    pub fn try_next_ping(&mut self) -> Option<PingFrame> {
+        self.ping_rx.try_recv().ok()
     }
 }
 
@@ -784,6 +827,22 @@ fn handle_datagram(data: &[u8], senders: &DemuxSenders, counters: &AtomicCounter
         if senders.control.try_send(data.to_vec()).is_err() {
             count_overflow(counters);
         }
+    } else if data.starts_with(b"RSHN") {
+        // v2.0.22 C5: ping replies arrive on the stream socket
+        // (the board answers via udpData to the request's source
+        // port). Same delivered-means-counted rule as HELLO
+        // (DS-39): a full channel drops the reply and counts it
+        // as overflow, never as received.
+        if let Ok(reply) = PingFrame::parse(data) {
+            if senders.ping.try_send(reply).is_ok() {
+                counters.ping_received.fetch_add(1, Ordering::Relaxed);
+            } else {
+                count_overflow(counters);
+            }
+        } else {
+            counters.dropped_malformed.fetch_add(1, Ordering::Relaxed);
+            counters.datagrams_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     } else if classify_datagram(data) == DatagramKind::Status {
         if let Ok(packet) = StatusPacket::parse(data) {
             counters.status_received.fetch_add(1, Ordering::Relaxed);
@@ -992,6 +1051,7 @@ mod tests {
         let (control_tx, _control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let (hello_tx, _hello_rx) = mpsc::channel(1);
         let (status_tx, _status_rx) = mpsc::channel(STATUS_CHANNEL_CAPACITY);
+        let (ping_tx, _ping_rx) = mpsc::channel(PING_CHANNEL_CAPACITY);
         hello_tx
             .try_send(test_hello_reply())
             .expect("pre-fill the hello channel");
@@ -1000,6 +1060,7 @@ mod tests {
             control: control_tx,
             hello: hello_tx,
             status: status_tx,
+            ping: ping_tx,
         };
         handle_datagram(&datagram, &senders, &counters);
         let snap = counters.snapshot();
@@ -1013,11 +1074,13 @@ mod tests {
         let (control_tx, _control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let (hello_tx, mut hello_rx) = mpsc::channel(1);
         let (status_tx, _status_rx) = mpsc::channel(STATUS_CHANNEL_CAPACITY);
+        let (ping_tx, _ping_rx) = mpsc::channel(PING_CHANNEL_CAPACITY);
         let senders = DemuxSenders {
             frame: frame_tx,
             control: control_tx,
             hello: hello_tx,
             status: status_tx,
+            ping: ping_tx,
         };
         handle_datagram(&datagram, &senders, &counters);
         assert_eq!(
@@ -1026,6 +1089,62 @@ mod tests {
             "a delivered HELLO counts"
         );
         assert!(hello_rx.try_recv().is_ok(), "the reply reached the channel");
+    }
+
+    /// C5 (v2.0.22): a `"RSHN"` ping reply is demuxed to the ping
+    /// channel and counted — it used to fall through to
+    /// `dropped_malformed`, so the engine never saw a reply. A
+    /// malformed RSHN datagram still counts as malformed, and a
+    /// reply dropped on a full channel is overflow, not received
+    /// (same DS-39 rule as HELLO).
+    #[test]
+    fn ping_reply_routed_and_counted() {
+        let reply = PingFrame::reply(3, 1000, 1100, 1150);
+        let datagram = reply.encode();
+        let counters = AtomicCounters::default();
+        let (frame_tx, _frame_rx) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
+        let (control_tx, _control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
+        let (hello_tx, _hello_rx) = mpsc::channel(HELLO_CHANNEL_CAPACITY);
+        let (status_tx, _status_rx) = mpsc::channel(STATUS_CHANNEL_CAPACITY);
+        let (ping_tx, mut ping_rx) = mpsc::channel(PING_CHANNEL_CAPACITY);
+        let senders = DemuxSenders {
+            frame: frame_tx,
+            control: control_tx,
+            hello: hello_tx,
+            status: status_tx,
+            ping: ping_tx,
+        };
+        handle_datagram(&datagram, &senders, &counters);
+        assert_eq!(
+            ping_rx.try_recv().expect("ping routed").seq,
+            3,
+            "the reply reached the ping channel"
+        );
+        assert_eq!(counters.snapshot().ping_received, 1);
+        // Malformed RSHN (bad CRC trailer) counts as malformed.
+        let mut bad = datagram;
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        handle_datagram(&bad, &senders, &counters);
+        let snap = counters.snapshot();
+        assert_eq!(snap.ping_received, 1, "a bad reply is not received");
+        assert_eq!(snap.dropped_malformed, 1);
+        // Full ping channel: the reply is overflow, not received.
+        let (ping_tx, _ping_rx) = mpsc::channel(1);
+        ping_tx
+            .try_send(PingFrame::reply(4, 1000, 1100, 1150))
+            .expect("pre-fill the ping channel");
+        let senders = DemuxSenders {
+            frame: mpsc::channel(FRAME_CHANNEL_CAPACITY).0,
+            control: mpsc::channel(CONTROL_CHANNEL_CAPACITY).0,
+            hello: mpsc::channel(HELLO_CHANNEL_CAPACITY).0,
+            status: mpsc::channel(STATUS_CHANNEL_CAPACITY).0,
+            ping: ping_tx,
+        };
+        handle_datagram(&datagram, &senders, &counters);
+        let snap = counters.snapshot();
+        assert_eq!(snap.ping_received, 1, "a dropped reply is not received");
+        assert!(snap.dropped_overflow >= 1, "the drop is counted");
     }
 
     /// DS-38: the flag + poke teardown `bind_typed` now runs when
@@ -1124,11 +1243,13 @@ mod tests {
         let (control_tx, _control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let (hello_tx, _hello_rx) = mpsc::channel(HELLO_CHANNEL_CAPACITY);
         let (status_tx, _status_rx) = mpsc::channel(STATUS_CHANNEL_CAPACITY);
+        let (ping_tx, _ping_rx) = mpsc::channel(PING_CHANNEL_CAPACITY);
         let senders = DemuxSenders {
             frame: frame_tx,
             control: control_tx,
             hello: hello_tx,
             status: status_tx,
+            ping: ping_tx,
         };
         let counters = AtomicCounters::default();
         // Fill the 1-capacity frame channel with a first frame.

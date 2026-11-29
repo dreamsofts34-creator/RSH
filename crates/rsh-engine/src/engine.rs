@@ -60,7 +60,7 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::metrics::EngineMetrics;
 use crate::ping_client::PingTracker;
-use crate::pipeline::{OutputState, PipelinePlan, ProcessingPipeline};
+use crate::pipeline::{DT_S, OutputState, PipelinePlan, ProcessingPipeline};
 use crate::sequence::{SeqDecision, SequenceTracker};
 use crate::watchdog::Watchdog;
 
@@ -83,9 +83,12 @@ pub const FRAME_SILENCE_PARK_AFTER: Duration = Duration::from_secs(2);
 pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 /// Ping cadence: one NTP-style ping request per second.
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
-/// Expected stream-frame spacing in µs (200 Hz), the baseline for
-/// the inter-arrival jitter metric.
-pub const EXPECTED_FRAME_INTERVAL_US: u32 = 5_000;
+/// Expected stream-frame spacing in µs (250 Hz, v2.0.22 C2 — was
+/// 5 ms / 200 Hz), the baseline for the inter-arrival jitter
+/// metric. At 250 Hz the board timestamps are 4000 µs apart: with
+/// the old 5000 µs baseline a perfectly steady stream read a false
+/// ~1000 µs jitter floor.
+pub const EXPECTED_FRAME_INTERVAL_US: u32 = 4_000;
 
 /// Windows timer-resolution guard: the 200 Hz loop ticks on a
 /// `tokio::time::interval(5 ms)`, but Windows timers (and
@@ -150,8 +153,9 @@ pub fn signed_timestamp_delta_us(new: u32, old: u32) -> i64 {
 }
 
 /// Inter-arrival jitter (µs) for one timestamp step: the distance
-/// of the signed delta from the expected 5 ms spacing. Never
-/// overflows: the signed delta keeps reordered arrivals small.
+/// of the signed delta from the expected 4 ms spacing (250 Hz,
+/// v2.0.22 C2). Never overflows: the signed delta keeps reordered
+/// arrivals small.
 #[must_use]
 pub fn inter_arrival_jitter_us(new: u32, old: u32) -> u64 {
     let delta = signed_timestamp_delta_us(new, old);
@@ -304,6 +308,43 @@ pub trait OutputSink: Send {
 pub trait PingSender: Send {
     /// Send one ping request frame toward the board.
     fn send_ping(&mut self, frame: PingFrame);
+}
+
+/// [`PingSender`] over a replaceable channel slot (v2.0.22 C5).
+///
+/// The engine is built once and lives for the app's lifetime, but
+/// the forwarder — which owns the ping-request receiver — is torn
+/// down and rebuilt on every Connect/Disconnect. The supervisor
+/// installs a fresh request sender into the shared slot on each
+/// Connect (and clears it on Disconnect); this sender forwards the
+/// engine's 1 Hz requests into whatever slot is live. A missing
+/// slot (disconnected) or a full one (forwarder behind) drops the
+/// request silently: the engine re-issues every second, and a
+/// dropped request is indistinguishable from a lost reply — the
+/// 500 ms ping timeout covers both, with no retry.
+pub struct SharedPingSender {
+    slot: std::sync::Arc<std::sync::Mutex<Option<mpsc::Sender<PingFrame>>>>,
+}
+
+impl SharedPingSender {
+    /// Build a sender over `slot` (shared with the supervisor,
+    /// which installs a fresh request sender on each Connect and
+    /// clears it on Disconnect).
+    #[must_use]
+    pub fn new(slot: std::sync::Arc<std::sync::Mutex<Option<mpsc::Sender<PingFrame>>>>) -> Self {
+        Self { slot }
+    }
+}
+
+impl PingSender for SharedPingSender {
+    fn send_ping(&mut self, frame: PingFrame) {
+        let Ok(slot) = self.slot.lock() else {
+            return;
+        };
+        if let Some(tx) = slot.as_ref() {
+            let _ = tx.try_send(frame);
+        }
+    }
 }
 
 /// Failure from an [`OutputSink`]: the backend refused a state.
@@ -857,9 +898,18 @@ impl<S: PacketSource + 'static> WheelEngine<S> {
             }
             self.last_status_uptime_ms = Some(status.uptime_ms);
             self.sequence.ingest_status(&status);
+            // v2.0.22: the board cycle values + the PC-side gap count
+            // ride with the loss counters — `maxCycleUs` is the
+            // board-rate headroom evidence, and `gaps()` (PC-observed)
+            // against `board_seq_gap`/`board_tx_fail` is the loss
+            // split (air/PC vs board).
             self.metrics.update_status_counters(
                 self.sequence.board_seq_gap(),
                 self.sequence.board_tx_fail(),
+                self.sequence.max_cycle_us(),
+                self.sequence.board_overruns(),
+                self.sequence.governor(),
+                self.sequence.gaps(),
             );
             // v2.0.19: `status.btns_ex` (buttons 32-63) is ignored -
             // the buttons/encoders cleanup deleted every reader of it.
@@ -1056,6 +1106,17 @@ impl<S: PacketSource + 'static> WheelEngine<S> {
         // frames only) + the received count. The gap anchors on the
         // last ACCEPTED arrival: a duplicate retransmission's
         // arrival would corrupt the series.
+        // v2.0.22 C1(b): the same spacing is the ramps' wall-clock
+        // dt — measured here, before the anchor moves, so the
+        // pipeline advances ramps by real elapsed time instead of
+        // the fixed 5 ms tick (late frames stretched ramps ~60%).
+        // The first frame has no spacing yet and takes the nominal
+        // tick; the pipeline clamps the value to 1–20 ms (a stall
+        // gap never completes a ramp in one step).
+        let ramp_dt_s = match self.last_accepted_arrival {
+            Some(prev) => arrived.saturating_duration_since(prev).as_secs_f32(),
+            None => DT_S,
+        };
         if let Some(prev) = self.last_accepted_arrival {
             self.metrics
                 .record_arrival_gap(duration_us(arrived.saturating_duration_since(prev)));
@@ -1078,7 +1139,7 @@ impl<S: PacketSource + 'static> WheelEngine<S> {
             }
             SeqDecision::Duplicate => unreachable!("duplicates returned above"),
         };
-        let out = self.pipeline.process_with_gap(frame, skipped);
+        let out = self.pipeline.process_with_gap_dt(frame, skipped, ramp_dt_s);
         self.counters.frames_processed += 1;
         self.last_output = out;
         (out, Some(arrived))
@@ -1387,7 +1448,7 @@ mod tests {
     #[tokio::test]
     async fn happy_path_processes_frames_and_sends_output() {
         let mut harness = start(false);
-        for (seq, ts) in [(0, 0), (1, 5_000), (2, 10_000)] {
+        for (seq, ts) in [(0, 0), (1, 4_000), (2, 8_000)] {
             harness
                 .tx
                 .send(frame(seq, ts, 3300))
@@ -1399,7 +1460,9 @@ mod tests {
         assert_eq!(report.counters.frames_processed, 3);
         assert_eq!(report.counters.frames_dropped_duplicate, 0);
         assert_eq!(report.counters.sink_errors, 0);
-        // Board timestamps 5000 µs apart: jitter samples are exactly 0.
+        // Board timestamps 4000 µs apart (250 Hz, v2.0.22 C2):
+        // jitter samples are exactly 0 — the old 5000 µs baseline
+        // read a false ~1000 µs floor here.
         assert_eq!(report.metrics.jitter_p99(), Some(0));
         assert!(report.metrics.output_latency_p99().is_some());
         let states = recorded(&harness.states);
@@ -1535,16 +1598,16 @@ mod tests {
 
     #[test]
     fn signed_timestamp_delta_handles_reorder_and_wrap() {
-        assert_eq!(signed_timestamp_delta_us(5_000, 0), 5_000);
-        assert_eq!(inter_arrival_jitter_us(5_000, 0), 0);
-        // Reordered arrival: 5000 µs behind the previous timestamp.
-        assert_eq!(signed_timestamp_delta_us(5_000, 10_000), -5_000);
-        assert_eq!(inter_arrival_jitter_us(5_000, 10_000), 10_000);
-        // One missed tick: 10 000 µs spacing is 5 000 µs of jitter.
-        assert_eq!(inter_arrival_jitter_us(15_000, 5_000), 5_000);
+        assert_eq!(signed_timestamp_delta_us(4_000, 0), 4_000);
+        assert_eq!(inter_arrival_jitter_us(4_000, 0), 0);
+        // Reordered arrival: 4000 µs behind the previous timestamp.
+        assert_eq!(signed_timestamp_delta_us(4_000, 8_000), -4_000);
+        assert_eq!(inter_arrival_jitter_us(4_000, 8_000), 8_000);
+        // One missed tick: 8 000 µs spacing is 4 000 µs of jitter.
+        assert_eq!(inter_arrival_jitter_us(12_000, 4_000), 4_000);
         // u32 timestamp wrap: 4_294_967_290 -> 10 is +16, not ~2³².
         assert_eq!(signed_timestamp_delta_us(10, 4_294_967_290), 16);
-        assert_eq!(inter_arrival_jitter_us(10, 4_294_967_290), 4_984);
+        assert_eq!(inter_arrival_jitter_us(10, 4_294_967_290), 3_984);
     }
 
     #[tokio::test]
@@ -1555,7 +1618,7 @@ mod tests {
         // a ~4_294_957_295 µs jitter sample. The signed reading
         // must keep it at the true value.
         let mut harness = start(false);
-        for (seq, ts) in [(0, 0), (1, 5_000), (2, 10_000)] {
+        for (seq, ts) in [(0, 0), (1, 4_000), (2, 8_000)] {
             harness
                 .tx
                 .send(frame(seq, ts, 3300))
@@ -1563,19 +1626,19 @@ mod tests {
                 .expect("source channel open");
             sleep(Duration::from_millis(50)).await;
         }
-        // Retransmission of seq 1, timestamp 5000 — 5000 µs behind
+        // Retransmission of seq 1, timestamp 4000 — 4000 µs behind
         // the previous frame. L1: jitter is recorded only for
         // accepted frames, so this duplicate yields NO sample.
         harness
             .tx
-            .send(frame(1, 5_000, 3300))
+            .send(frame(1, 4_000, 3300))
             .await
             .expect("source channel open");
         sleep(Duration::from_millis(50)).await;
         let report = stop_and_report(&mut harness).await;
         assert_eq!(report.counters.frames_dropped_duplicate, 1);
         // Samples: 0, 0 — the duplicate contributed nothing.
-        // Nearest-rank p99 is 0, never ~2³² and never 10_000.
+        // Nearest-rank p99 is 0, never ~2³² and never 8_000.
         assert_eq!(report.metrics.jitter_p99(), Some(0));
     }
 
@@ -1608,8 +1671,8 @@ mod tests {
         assert_eq!(report.counters.frames_dropped_duplicate, 1);
         assert_eq!(report.sequence_gaps, 4);
         assert!((report.metrics.loss_fraction() - 4.0 / 6.0).abs() < f64::EPSILON);
-        // Jitter samples: only the accepted seq-5 frame, |25000-0-5000|.
-        assert_eq!(report.metrics.jitter_p99(), Some(20_000));
+        // Jitter samples: only the accepted seq-5 frame, |25000-0-4000|.
+        assert_eq!(report.metrics.jitter_p99(), Some(21_000));
     }
 
     #[tokio::test]
@@ -1712,7 +1775,7 @@ mod tests {
         );
         let stop = engine.stop_handle();
         let join = tokio::spawn(engine.run());
-        for (seq, ts) in [(0, 0), (1, 5_000), (2, 10_000)] {
+        for (seq, ts) in [(0, 0), (1, 4_000), (2, 8_000)] {
             tx.send(frame(seq, ts, 3300))
                 .await
                 .expect("source channel open");
@@ -1723,9 +1786,10 @@ mod tests {
             .await
             .expect("run() returns within 5 s of stop()")
             .expect("engine task joins cleanly");
-        // Board timestamps 5000 µs apart: once two frames have
-        // arrived the jitter samples are exactly 0, and the sink must
-        // have observed that live — not "unmeasured" forever.
+        // Board timestamps 4000 µs apart (250 Hz): once two frames
+        // have arrived the jitter samples are exactly 0, and the
+        // sink must have observed that live — not "unmeasured"
+        // forever.
         let seen = seen.lock().expect("read recorded metrics");
         assert!(
             seen.contains(&Some(0)),
@@ -2305,5 +2369,45 @@ mod tests {
         let report = stop_and_report(&mut harness).await;
         assert_eq!(report.metrics.seq_gap, 7);
         assert_eq!(report.metrics.tx_fail, 3);
+    }
+
+    /// v2.0.22: the board cycle values (`maxCycleUs` / `overruns` /
+    /// governor) and the PC-side gap count reach the metrics — the
+    /// loss split is `pc_seq_gaps` (air/PC) against `seq_gap` /
+    /// `tx_fail` (board). The status packet is sent after the frames
+    /// (the board sends status at 1 Hz, so the pass-through refreshes
+    /// on that cadence, like `seq_gap` / `tx_fail` already did).
+    #[tokio::test]
+    async fn status_packet_updates_board_cycle_and_loss_split() {
+        let mut harness = start(false);
+        // Frames 0 then 3: the PC itself sees 2 skipped sequences.
+        harness
+            .tx
+            .send(frame(0, 0, 3300))
+            .await
+            .expect("source channel open");
+        harness
+            .tx
+            .send(frame(3, 5000, 3300))
+            .await
+            .expect("source channel open");
+        sleep(Duration::from_millis(60)).await;
+        let mut board_status = status(7, 3);
+        board_status.overruns = 5;
+        board_status.max_cycle_us = 2140;
+        board_status.governor = 2;
+        harness
+            .status_tx
+            .send(board_status)
+            .await
+            .expect("status channel open");
+        sleep(Duration::from_millis(60)).await;
+        let report = stop_and_report(&mut harness).await;
+        assert_eq!(report.metrics.seq_gap, 7);
+        assert_eq!(report.metrics.tx_fail, 3);
+        assert_eq!(report.metrics.max_cycle_us, 2140);
+        assert_eq!(report.metrics.overruns, 5);
+        assert_eq!(report.metrics.governor, 2);
+        assert_eq!(report.metrics.pc_seq_gaps, 2);
     }
 }

@@ -441,7 +441,11 @@ pub struct VjoyStatus {
 /// `loop_hz` / jitter / latencies are [`None`] until ticks are
 /// measured, `loss_pct` is always a number (0 % loss is real), and
 /// `seq_gap` / `tx_fail` are the board's counters from the latest
-/// status packet.
+/// status packet. The loss split (v2.0.22) is `pc_seq_gaps` — gaps
+/// the PC itself saw in the stream — against the board-side
+/// `seq_gap` / `tx_fail`: PC gaps ≫ board loss means the loss
+/// happens in the air / on the PC; board loss ≫ PC gaps means the
+/// board itself drops frames.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagStats {
@@ -493,6 +497,35 @@ pub struct DiagStats {
     pub seq_gap: u64,
     /// `txFail` counter from the latest status packet.
     pub tx_fail: u64,
+    /// Longest board sample cycle in µs over the last 1 s status
+    /// window (v2.0.22, from the status packet's `maxCycleUs`):
+    /// the per-cycle cost the board send-rate decision is gated on.
+    /// `0` until the first status packet arrives.
+    #[serde(default)]
+    pub max_cycle_us: u16,
+    /// Board overruns since boot (v2.0.22, accumulated across
+    /// reboots): sample cycles whose work exceeded the send period.
+    #[serde(default)]
+    pub overruns: u64,
+    /// Board sampling-governor level (v2.0.22, latest status
+    /// packet): 0 = full rate (8 steer / 4 pedal samples, 5 ms),
+    /// 1–2 = fewer steer samples, 3 = 100 pps fallback (10 ms).
+    #[serde(default)]
+    pub governor: u8,
+    /// PC-side sequence gaps (v2.0.22): stream sequences the PC saw
+    /// skipped — the air/PC half of the loss split. Compare with
+    /// `seq_gap` (board-side skips) + `tx_fail` (board-side failed
+    /// sends): PC gaps ≫ board loss ⇒ loss happens in the air / on
+    /// the PC; board loss ≫ PC gaps ⇒ the board itself drops frames.
+    /// Refreshed on the 1 Hz status cadence, like the board counters.
+    #[serde(default)]
+    pub pc_seq_gaps: u64,
+    /// Air loss (v2.0.22 C4): PC gap increments − board `seqGap` /
+    /// `txFail` increments since the first status packet — the
+    /// computed split, not just the two sides. `0` until the first
+    /// status packet anchors the baseline.
+    #[serde(default)]
+    pub air_seq_gaps: u64,
     /// IPC dispatch latency p50 in milliseconds, across methods
     /// (DS-82): the daemon-side cost of one round-trip. [`None`]
     /// until the daemon has measured a dispatch.

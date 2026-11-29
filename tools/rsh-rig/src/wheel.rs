@@ -3,7 +3,7 @@
 //!
 //! The wheel is pure logic — no tokio, no channels — so a scenario's
 //! frame stream is a pure function of its config and seed. The
-//! harness task owns the timing (200 Hz), the channels, and the ping
+//! harness task owns the timing (250 Hz), the channels, and the ping
 //! replies; this module only decides *what* the board would send on
 //! each tick.
 //!
@@ -99,21 +99,21 @@ pub struct WheelConfig {
     pub ping_delay_base_us: u64,
     /// Ping delay jitter σ (µs).
     pub ping_delay_jitter_us: u64,
-    /// Wheel emit period (µs). Default 5100 = 196 Hz — a DOCUMENTED
+    /// Wheel emit period (µs). Default 4080 = 245 Hz — a DOCUMENTED
     /// HARNESS LIMITATION (H-2), not a product rate: the engine ticks
     /// at 200 Hz and the OLD drain took at most one frame per tick
-    /// (latest-wins), so a wheel emitting at exactly 200 Hz coalesced
-    /// ~3–14% of frames by phase drift and the soak SLOs (loss < 0.5%,
-    /// coalesced ≤ 0.5%) could not be read off it. The Round 2
-    /// multi-frame drain processes every frame (deep-scan gate:
-    /// emit-200hz coalesced 0% at 200 Hz), so the 196 Hz default is
-    /// kept as the documented soak default, not because the drain
-    /// needs it. At 196 Hz at most one frame lands per tick window,
-    /// so every emit is drained exactly once regardless of phase,
-    /// and the 195/s rate SLO still holds. The true 200 Hz
-    /// coalescing rate is measured by the `emit-200hz` scenario
-    /// (5000 µs), which reports `coalescedPercent` with no ≤ 0.5%
-    /// assertion on it.
+    /// (latest-wins), so a wheel emitting at exactly the board rate
+    /// (250 Hz, v2.0.22 C2) coalesced ~3–14% of frames by phase
+    /// drift and the soak SLOs (loss < 0.5%, coalesced ≤ 0.5%)
+    /// could not be read off it. The Round 2 multi-frame drain
+    /// processes every frame (deep-scan gate: emit-250hz coalesced
+    /// 0% at 250 Hz), so the 245 Hz default is kept as the
+    /// documented soak default, not because the drain needs it. At
+    /// 245 Hz ~1.2 frames land per 5 ms tick window and the drain
+    /// processes every one, and the 240/s rate SLO still holds. The
+    /// true 250 Hz coalescing rate is measured by the `emit-250hz`
+    /// scenario (4000 µs), which reports `coalescedPercent` with no
+    /// ≤ 0.5% assertion on it.
     pub tick_interval_us: u64,
 }
 
@@ -139,12 +139,12 @@ impl Default for WheelConfig {
             require_auth: true,
             ping_delay_base_us: 300,
             ping_delay_jitter_us: 150,
-            tick_interval_us: 5100,
+            tick_interval_us: 4080,
         }
     }
 }
 
-/// What the wheel produced on one 5 ms tick.
+/// What the wheel produced on one 4 ms tick.
 #[derive(Clone, Debug, Default)]
 pub struct TickOut {
     /// Wire-encoded stream frames to deliver this tick (usually 0–1;
@@ -241,7 +241,7 @@ pub struct VirtualWheel {
     seq: u16,
     /// Board timestamp accumulator (µs, f64 for drift precision).
     ts_us: f64,
-    /// Tick index (5 ms each).
+    /// Tick index (4 ms each).
     tick: u64,
     /// Cumulative encoder counts.
     encoders: [i16; 4],
@@ -313,13 +313,13 @@ impl VirtualWheel {
     }
 
     /// Wheel emit period (µs) — [`WheelConfig::tick_interval_us`]:
-    /// 5100 (196 Hz) by default, 5000 for the `emit-200hz` probe.
+    /// 4080 (245 Hz) by default, 4000 for the `emit-250hz` probe.
     #[must_use]
     pub fn tick_interval_us(&self) -> u64 {
         self.cfg.tick_interval_us
     }
 
-    /// Elapsed board seconds (tick * 5 ms) — public for the harness
+    /// Elapsed board seconds (tick * 4 ms) — public for the harness
     /// task's drain-cap diagnostics.
     #[must_use]
     pub fn now_s_pub(&self) -> f64 {
@@ -366,12 +366,12 @@ impl VirtualWheel {
         }
     }
 
-    /// Elapsed board seconds (tick * 5 ms).
+    /// Elapsed board seconds (tick * 4 ms).
     fn now_s(&self) -> f64 {
-        self.tick as f64 * 0.005
+        self.tick as f64 * 0.004
     }
 
-    /// Advance one 5 ms tick; returns the frames/status for this tick.
+    /// Advance one 4 ms tick; returns the frames/status for this tick.
     /// The board clock advances even during silence (the board keeps
     /// sampling; only the air is quiet) except across a reboot, which
     /// resets seq/ts/encoders.
@@ -423,7 +423,7 @@ impl VirtualWheel {
         }
 
         // Advance the board clock (drift applied) every tick.
-        self.ts_us += 5000.0 * (1.0 + self.cfg.clock_drift_ppm / 1_000_000.0);
+        self.ts_us += 4000.0 * (1.0 + self.cfg.clock_drift_ppm / 1_000_000.0);
 
         // Silence windows: reboot, wifi-drop, safe-mode, user-chaos
         // dropouts. No frame is emitted, but the clock keeps running
@@ -558,7 +558,7 @@ impl VirtualWheel {
     /// Capped at 64 per tick (L-1): the reorder queue is bounded by
     /// construction (5% hold chance, 1–3 tick hold ≈ ≤ 1 frame/tick
     /// in practice), so the cap never binds on a healthy run — it is
-    /// a backstop so a pathological queue cannot stall the 5 ms tick.
+    /// a backstop so a pathological queue cannot stall the 4 ms tick.
     /// Unreleased frames stay queued for the next tick.
     fn release_due(&mut self) -> Vec<Vec<u8>> {
         let mut released = Vec::new();
@@ -718,7 +718,7 @@ impl VirtualWheel {
         // wrap. `ts_us as u32` does NOT wrap — Rust float→int casts
         // SATURATE — so a wheel started near u32::MAX (long-soak
         // `ts_start`) froze every timestamp at u32::MAX after ~2
-        // ticks: deltas of 0, engine jitter exactly 5000, and the
+        // ticks: deltas of 0, engine jitter exactly 4000, and the
         // wrap the scenario exists to test never happened. Wrap
         // explicitly through u64 (the accumulator itself stays
         // monotonic: `board_now_us` feeds the ping t1/t2 stamps,
@@ -937,9 +937,9 @@ mod tests {
     fn board_timestamp_wraps_instead_of_saturating() {
         // Regression: `ts_us as u32` saturates at u32::MAX, so a wheel
         // started near the wrap froze every timestamp at u32::MAX
-        // (long-soak engine jitter exactly 5000, and the u32 wrap the
+        // (long-soak engine jitter exactly 4000, and the u32 wrap the
         // scenario exists to test never happened). The timestamp must
-        // wrap: from ts_start 4_294_960_000 the frames step 5000.5 µs
+        // wrap: from ts_start 4_294_960_000 the frames step 4000.4 µs
         // and cross u32::MAX within ~2 ticks.
         let mut wheel = VirtualWheel::new(WheelConfig {
             ts_start: 4_294_960_000,
@@ -965,11 +965,11 @@ mod tests {
             !stamps.contains(&u32::MAX),
             "timestamp saturated: {stamps:?}"
         );
-        // Signed deltas across the wrap stay ~one tick (5000.5 µs).
+        // Signed deltas across the wrap stay ~one tick (4000.4 µs).
         for w in stamps.windows(2) {
             let d = rsh_engine::engine::signed_timestamp_delta_us(w[1], w[0]);
             assert!(
-                (4999..=5002).contains(&d),
+                (3999..=4002).contains(&d),
                 "delta {d} across wrap: {stamps:?}"
             );
         }
@@ -1022,7 +1022,7 @@ mod tests {
         // L-1 backstop: even with 100 frames held for reorder, one
         // `release_due` returns at most 64 and keeps the rest queued
         // for the next tick — a pathological queue cannot stall the
-        // 5 ms tick, and nothing is dropped by the cap.
+        // 4 ms tick, and nothing is dropped by the cap.
         let mut wheel = VirtualWheel::new(WheelConfig {
             require_auth: false,
             ..WheelConfig::default()

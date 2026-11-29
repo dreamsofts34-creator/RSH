@@ -275,6 +275,28 @@ pub struct EngineMetrics {
     pub seq_gap: u64,
     /// `txFail` counter passed through from the latest status packet.
     pub tx_fail: u64,
+    /// Latest board `maxCycleUs` in µs (v2.0.22, 1 s windowed max
+    /// from the latest status packet): the per-cycle cost the board
+    /// send-rate decision is gated on. `0` until the first status
+    /// packet.
+    pub max_cycle_us: u16,
+    /// Board `overruns` accumulated across status packets (v2.0.22,
+    /// reboot-safe): sample cycles whose work exceeded the send
+    /// period.
+    pub overruns: u64,
+    /// Latest board governor level (v2.0.22, 0 = full rate).
+    pub governor: u8,
+    /// PC-side sequence gaps (v2.0.22): stream sequences the PC saw
+    /// skipped — the air/PC half of the loss split, against the
+    /// board-side `seq_gap` / `tx_fail` above.
+    pub pc_seq_gaps: u64,
+    /// Loss-split baseline (v2.0.22, internal — skipped by serde):
+    /// (`pc_seq_gaps`, `seq_gap`, `tx_fail`) at the FIRST status
+    /// packet. The board counters are cumulative since boot, so
+    /// only increments AFTER this baseline are comparable with the
+    /// PC's gaps over the same interval — see [`Self::air_seq_gaps`].
+    #[serde(skip)]
+    air_loss_base: Option<(u64, u64, u64)>,
     /// PC-side inter-arrival gap p99 (µs, F4 v2.0.21): the gap
     /// between successive accepted frames as the engine received
     /// them. Unlike the jitter tracker (which measures deviation
@@ -328,6 +350,11 @@ impl EngineMetrics {
             packet_loss: LossWindow::new(),
             seq_gap: 0,
             tx_fail: 0,
+            max_cycle_us: 0,
+            overruns: 0,
+            governor: 0,
+            pc_seq_gaps: 0,
+            air_loss_base: None,
             arrival_gap_p99_us: P99Tracker::new(),
             arrival_gap_max_us: 0,
             age_at_output_p99_us: P99Tracker::new(),
@@ -407,10 +434,53 @@ impl EngineMetrics {
         self.packet_loss.record_many(u32::from(skipped), 1);
     }
 
-    /// Pass through the `seqGap`/`txFail` counters from a status packet.
-    pub fn update_status_counters(&mut self, seq_gap: u64, tx_fail: u64) {
+    /// Pass through the `seqGap`/`txFail` counters plus the board
+    /// cycle values (`maxCycleUs`/`overruns`/`governor`) and the
+    /// PC-side gap count from a status packet. `seq_gap`/`tx_fail`/
+    /// `overruns` are the tracker's reboot-safe accumulated totals;
+    /// `max_cycle_us`/`governor` are the latest values. The first
+    /// call also anchors the loss-split baseline (see
+    /// [`Self::air_seq_gaps`]).
+    pub fn update_status_counters(
+        &mut self,
+        seq_gap: u64,
+        tx_fail: u64,
+        max_cycle_us: u16,
+        overruns: u64,
+        governor: u8,
+        pc_seq_gaps: u64,
+    ) {
+        if self.air_loss_base.is_none() {
+            self.air_loss_base = Some((pc_seq_gaps, seq_gap, tx_fail));
+        }
         self.seq_gap = seq_gap;
         self.tx_fail = tx_fail;
+        self.max_cycle_us = max_cycle_us;
+        self.overruns = overruns;
+        self.governor = governor;
+        self.pc_seq_gaps = pc_seq_gaps;
+    }
+
+    /// Air loss over the loss-split interval (v2.0.22, audit C4):
+    /// PC gap increments − board `seqGap` increments − board
+    /// `txFail` increments, all since the first status packet.
+    /// A board gap is a sequence the board itself skipped (never
+    /// built); a `txFail` is a packet built but never sent — both
+    /// are board-side, never in the air, so both are subtracted.
+    /// `None` until the first status packet anchors the baseline
+    /// (the board counters are cumulative since boot, so without
+    /// the baseline the two sides would be incomparable). The
+    /// result saturates at 0: a board that drops more than the PC
+    /// sees missing is board loss, not negative air loss.
+    #[must_use]
+    pub fn air_seq_gaps(&self) -> Option<u64> {
+        let (pc_base, seq_base, tx_base) = self.air_loss_base?;
+        let pc_delta = self.pc_seq_gaps.saturating_sub(pc_base);
+        let board_delta = self
+            .seq_gap
+            .saturating_sub(seq_base)
+            .saturating_add(self.tx_fail.saturating_sub(tx_base));
+        Some(pc_delta.saturating_sub(board_delta))
     }
 
     /// The five p99s, cached (PERF P1-3): the five 256-sample
@@ -617,7 +687,7 @@ mod tests {
             metrics.record_packet(true);
         }
         metrics.record_packet(false);
-        metrics.update_status_counters(7, 3);
+        metrics.update_status_counters(7, 3, 2140, 0, 0, 0);
         assert_eq!(metrics.jitter_p99(), Some(100));
         assert_eq!(metrics.output_latency_p99(), Some(200));
         assert_eq!(metrics.e2e_latency_p99(), Some(300));
@@ -666,13 +736,52 @@ mod tests {
         let mut metrics = EngineMetrics::new();
         assert_eq!(metrics.seq_gap, 0);
         assert_eq!(metrics.tx_fail, 0);
-        metrics.update_status_counters(7, 3);
+        assert_eq!(metrics.max_cycle_us, 0);
+        assert_eq!(metrics.overruns, 0);
+        assert_eq!(metrics.governor, 0);
+        assert_eq!(metrics.pc_seq_gaps, 0);
+        metrics.update_status_counters(7, 3, 2140, 5, 1, 4);
         assert_eq!(metrics.seq_gap, 7);
         assert_eq!(metrics.tx_fail, 3);
+        assert_eq!(metrics.max_cycle_us, 2140);
+        assert_eq!(metrics.overruns, 5);
+        assert_eq!(metrics.governor, 1);
+        assert_eq!(metrics.pc_seq_gaps, 4);
+        // The first status packet anchors the loss-split baseline,
+        // so the air loss over this interval is 0 so far.
+        assert_eq!(metrics.air_seq_gaps(), Some(0));
         // Latest status packet wins (pass-through, not accumulation).
-        metrics.update_status_counters(9, 3);
+        metrics.update_status_counters(9, 3, 3500, 6, 2, 7);
         assert_eq!(metrics.seq_gap, 9);
         assert_eq!(metrics.tx_fail, 3);
+        assert_eq!(metrics.max_cycle_us, 3500);
+        assert_eq!(metrics.overruns, 6);
+        assert_eq!(metrics.governor, 2);
+        assert_eq!(metrics.pc_seq_gaps, 7);
+        // PC gaps +3 (4→7), board seqGap +2 (7→9), txFail +0:
+        // air loss is 1.
+        assert_eq!(metrics.air_seq_gaps(), Some(1));
+    }
+
+    /// v2.0.22 C4: the air loss is PC increments minus board
+    /// increments over the same interval, anchored at the first
+    /// status packet — board history from before the engine
+    /// started (the seeded boot counters) never counts as air loss,
+    /// and board loss can never make it negative.
+    #[test]
+    fn air_seq_gaps_subtracts_board_increments_over_same_interval() {
+        let mut metrics = EngineMetrics::new();
+        assert_eq!(metrics.air_seq_gaps(), None);
+        // Board already at 800 seqGap / 10 txFail when the engine
+        // starts (boot history); the PC has seen 5 gaps already.
+        metrics.update_status_counters(800, 10, 2000, 0, 0, 5);
+        assert_eq!(metrics.air_seq_gaps(), Some(0));
+        // Interval: PC +20 gaps, board seqGap +4, txFail +1 → 15 air.
+        metrics.update_status_counters(804, 11, 2000, 0, 0, 25);
+        assert_eq!(metrics.air_seq_gaps(), Some(15));
+        // Board drops more than the PC sees missing: saturates at 0.
+        metrics.update_status_counters(830, 11, 2000, 0, 0, 25);
+        assert_eq!(metrics.air_seq_gaps(), Some(0));
     }
 
     /// F4 (v2.0.21): arrival-gap p99 + max, age-at-output p99, and

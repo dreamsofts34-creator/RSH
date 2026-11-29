@@ -126,10 +126,10 @@ pub struct ModuleTuning {
     /// Only the steering module reads it (S2).
     pub scale_right: f32,
     /// Pedal press ramp in milliseconds (0 = no ramp, instant).
-    /// Default `150`.
+    /// Default `0` (v2.0.22 C1 — was `150`).
     pub press_ms: f32,
     /// Pedal release ramp in milliseconds (0 = no ramp, instant).
-    /// Default `100`.
+    /// Default `0` (v2.0.22 C1 — was `100`).
     pub release_ms: f32,
     /// Shifter gate mode (only the shifter module reads this).
     pub gate_mode: ShifterGateMode,
@@ -185,13 +185,16 @@ impl Default for ModuleTuning {
             enabled: true,
             deadzone: 0.02,
             curve_strength: 0.0,
-            // v2.0.21 P2: smoothing off by default (was 0.3). The
-            // per-module press/release ramps stay at the legacy
-            // 150/100 ms here — this struct default is
-            // module-agnostic, so the per-module values live in
+            // v2.0.22 C1: ramps are instant by default (press 0 /
+            // release 0). The old 150/100 ms legacy defaults were
+            // the biggest remaining in-code lag (a 100 ms accel
+            // ramp stretched to ~160 ms wall-clock at p99 arrival
+            // spacing); the per-module values live in
             // `rsh_api::{default_press_ms, default_release_ms}`
-            // (throttle 100/50, brake 0/50, clutch 50/300), which
-            // `get_tuning` applies before the plan is built.
+            // (throttle 0/0, brake 0/25, clutch 50/50), which
+            // `get_tuning` applies before the plan is built — and
+            // any path that bypasses them now gets instant ramps
+            // instead of the slow legacy ones.
             smoothing: 0.0,
             min_mv: DEFAULT_MIN_MV,
             max_mv: DEFAULT_MAX_MV,
@@ -201,8 +204,8 @@ impl Default for ModuleTuning {
             // --- Steering per-module tuning ---
             scale_left: 1.0,
             scale_right: 1.0,
-            press_ms: 150.0,
-            release_ms: 100.0,
+            press_ms: 0.0,
+            release_ms: 0.0,
             gate_mode: ShifterGateMode::Sequential,
             // --- Shifter per-module tuning ---
             shift_lockout_ms: 50.0,
@@ -239,12 +242,12 @@ impl ModuleTuning {
         out.press_ms = if self.press_ms <= 0.0 {
             0.0
         } else {
-            clamp_finite(self.press_ms, 10.0, 2000.0, 150.0)
+            clamp_finite(self.press_ms, 10.0, 2000.0, 0.0)
         };
         out.release_ms = if self.release_ms <= 0.0 {
             0.0
         } else {
-            clamp_finite(self.release_ms, 10.0, 2000.0, 100.0)
+            clamp_finite(self.release_ms, 10.0, 2000.0, 0.0)
         };
         out.bite_point = clamp_finite(self.bite_point, 0.0, 1.0, 0.0);
         // --- Shifter per-module tuning ---
@@ -326,18 +329,18 @@ impl PipelinePlan {
 
 impl Default for PipelinePlan {
     fn default() -> Self {
-        // v2.0.21 P2 factory defaults (new installs + 1-tap reset
+        // v2.0.22 C1 factory defaults (new installs + 1-tap reset
         // only — stored profiles keep their own values):
         // steering 360° lock (scale 0.4) with no smoothing, throttle
-        // press 100 / release 50, brake press 0 (instant) / release
-        // 50 with progressive curve 1.3 (strength 0.3), clutch press
-        // 50 / release 300 with 15% slip zone, handbrake press 0
-        // instant, shifter lockout 50 ms, horn 400 ms momentary.
-        // Deadzone is 0.02 everywhere (noisy 50k pots must not
-        // drift). The generic `ModuleTuning::default` keeps the
-        // legacy 150/100 ramps (module-agnostic by design), so
-        // every per-module ramp is overridden here; the live plan
-        // always comes from `get_tuning` + the profile anyway.
+        // press 0 / release 0 (instant), brake press 0 (instant) /
+        // release 25 with progressive curve 1.3 (strength 0.3),
+        // clutch press 50 / release 50 with 15% slip zone,
+        // handbrake press 0 instant, shifter lockout 50 ms, horn
+        // 400 ms momentary. Deadzone is 0.02 everywhere (noisy 50k
+        // pots must not drift). The generic `ModuleTuning::default`
+        // is instant too (0/0 since C1), so every per-module ramp
+        // is overridden here; the live plan always comes from
+        // `get_tuning` + the profile anyway.
         Self {
             steering: ModuleTuning {
                 scale: 0.4,
@@ -346,20 +349,20 @@ impl Default for PipelinePlan {
                 ..ModuleTuning::default()
             },
             accelerator: ModuleTuning {
-                press_ms: 100.0,
-                release_ms: 50.0,
+                press_ms: 0.0,
+                release_ms: 0.0,
                 ..ModuleTuning::default()
             },
             brake: ModuleTuning {
                 press_ms: 0.0,
-                release_ms: 50.0,
+                release_ms: 25.0,
                 curve_strength: 0.3,
                 ..ModuleTuning::default()
             },
             clutch: ModuleTuning {
                 enabled: false,
                 press_ms: 50.0,
-                release_ms: 300.0,
+                release_ms: 50.0,
                 bite_width: 0.15,
                 ..ModuleTuning::default()
             },
@@ -821,29 +824,63 @@ impl ProcessingPipeline {
     /// glitch filter it used to scale was deleted with the
     /// encoders, so `skipped` is accepted and ignored.)
     ///
-    /// P2-1: when `frame.flags.axis_invalid` is set, the suspect
-    /// axis sample is untrusted (the board flags a rail-stuck /
-    /// failed axis, whose value sits at full deflection) — that axis
-    /// holds its last good output instead of being driven from it.
-    ///
-    /// v2.0.20 (RC-1): the hold is PER-AXIS. The wire carries only
-    /// one bit (protocol v2.2 frozen — no per-axis mask), so the
-    /// suspect is identified from the frame itself: an axis whose
-    /// sample sits at rail (0 or `DEFAULT_MAX_MV` mV) is the one the
-    /// board's rail-stuck criterion fires on, and only it is held;
-    /// every other axis is processed live — a released handbrake at
-    /// rail 0 used to freeze the steering too. When NO axis is at
-    /// rail the flag must come from jitter or an I2C failure, which
-    /// no frame value can identify, so every present axis is held
-    /// (the old behaviour) rather than trusting an unknown suspect. A missing
-    /// axis (`None`) is never held — there is no sample to distrust,
-    /// and the axis processors already emit neutral for it.
-    /// Filters/ramps are not fed a held sample, so resuming after
-    /// the flag clears continues from the held state. Buttons still
-    /// process the live frame (the flag is about axes only). Before
-    /// any good frame the hold is neutral.
+    /// Drives the pedal ramps from the nominal tick ([`DT_S`]).
+    /// The engine uses [`Self::process_with_gap_dt`] instead, with
+    /// the frame's measured wall-clock arrival spacing — a fixed
+    /// 5 ms `dt` stretches ramps in wall-clock time when frames
+    /// arrive late (arrival-gap p99 8 ms turned a 100 ms ramp into
+    /// ~160 ms); callers without a measured spacing (tests, the
+    /// rig) keep the nominal tick here.
     #[must_use]
     pub fn process_with_gap(&mut self, frame: &StreamFrame, skipped: u16) -> OutputState {
+        self.process_with_gap_dt(frame, skipped, DT_S)
+    }
+
+    /// Process one stream frame with a measured wall-clock `dt_s`
+    /// (seconds since the previous accepted frame — see
+    /// [`Self::process_with_gap`]): the pedal ramps advance by
+    /// real elapsed time, not by tick count, so a late frame does
+    /// not stretch a ramp. `dt_s` is clamped to `0.001..=0.02` s:
+    /// below 1 ms the step would be noise, and the 20 ms cap is a
+    /// STABILITY bound — a stall gap must never complete a ramp in
+    /// one step (that would jump the output to the live value
+    /// instead of slewing to it). At p99 spacing (8 ms) the ramp
+    /// still tracks wall-clock exactly; only gaps past 4× the
+    /// nominal tick are capped, and a 50 ms ramp then needs ≥3
+    /// frames to finish instead of jumping.
+    #[must_use]
+    pub fn process_with_gap_dt(
+        &mut self,
+        frame: &StreamFrame,
+        skipped: u16,
+        dt_s: f32,
+    ) -> OutputState {
+        let dt_s = if dt_s.is_finite() {
+            dt_s.clamp(0.001, 0.02)
+        } else {
+            DT_S
+        };
+        // P2-1: when `frame.flags.axis_invalid` is set, the suspect
+        // axis sample is untrusted (the board flags a rail-stuck /
+        // failed axis, whose value sits at full deflection) — that axis
+        // holds its last good output instead of being driven from it.
+        //
+        // v2.0.20 (RC-1): the hold is PER-AXIS. The wire carries only
+        // one bit (protocol v2.2 frozen — no per-axis mask), so the
+        // suspect is identified from the frame itself: an axis whose
+        // sample sits at rail (0 or `DEFAULT_MAX_MV` mV) is the one the
+        // board's rail-stuck criterion fires on, and only it is held;
+        // every other axis is processed live — a released handbrake at
+        // rail 0 used to freeze the steering too. When NO axis is at
+        // rail the flag must come from jitter or an I2C failure, which
+        // no frame value can identify, so every present axis is held
+        // (the old behaviour) rather than trusting an unknown suspect. A missing
+        // axis (`None`) is never held — there is no sample to distrust,
+        // and the axis processors already emit neutral for it.
+        // Filters/ramps are not fed a held sample, so resuming after
+        // the flag clears continues from the held state. Buttons still
+        // process the live frame (the flag is about axes only). Before
+        // any good frame the hold is neutral.
         let mut out = OutputState::neutral();
 
         // NOTE (bench-gate fix attempt): reading the tunings by
@@ -878,6 +915,7 @@ impl ProcessingPipeline {
                 &accel_tuning,
                 &mut self.accel_filter,
                 &mut self.accel_ramp,
+                dt_s,
             )
             .0;
             self.last_good_axes[ACCEL_SLOT] = out.accelerator;
@@ -891,6 +929,7 @@ impl ProcessingPipeline {
                 &brake_tuning,
                 &mut self.brake_filter,
                 &mut self.brake_ramp,
+                dt_s,
             )
             .0;
             self.last_good_axes[BRAKE_SLOT] = out.brake;
@@ -904,6 +943,7 @@ impl ProcessingPipeline {
                 &clutch_tuning,
                 &mut self.clutch_filter,
                 &mut self.clutch_ramp,
+                dt_s,
             )
             .0;
             self.last_good_axes[CLUTCH_SLOT] = out.clutch;
@@ -923,6 +963,7 @@ impl ProcessingPipeline {
                 &handbrake_tuning,
                 &mut self.handbrake_filter,
                 &mut self.handbrake_ramp,
+                dt_s,
             )
         };
         // H1/H3: the latch holds the output at full after the input
@@ -1369,18 +1410,21 @@ fn invalid_hold_axes(frame: &StreamFrame) -> [bool; 5] {
 }
 
 /// Pedal chain for one tick: map → saturation → bite → deadzone →
-/// curve → smooth → ramp. Returns `(ramped, pre_ramp)` — the ramped
-/// output first, and the pre-ramp (post-smoothing) value second: the
-/// handbrake latch edge test reads the pre-ramp value (P2-3), so a
-/// short button-mode tap still toggles the latch even though the
-/// default 150 ms press ramp has not risen past 0.5 yet. Returns
-/// `(0.0, 0.0)` (and resets filter and ramp) when the module is
-/// disabled or the axis is missing.
+/// curve → smooth → ramp. `dt_s` is the measured wall-clock time
+/// since the previous accepted frame (v2.0.22 C1): the ramp advances
+/// by real elapsed time, so late frames do not stretch it. Returns
+/// `(ramped, pre_ramp)` — the ramped output first, and the pre-ramp
+/// (post-smoothing) value second: the handbrake latch edge test
+/// reads the pre-ramp value (P2-3), so a short button-mode tap
+/// still toggles the latch even though the press ramp has not risen
+/// past 0.5 yet. Returns `(0.0, 0.0)` (and resets filter and ramp)
+/// when the module is disabled or the axis is missing.
 fn process_pedal_axis(
     mv: Option<u16>,
     tuning: &ModuleTuning,
     filter: &mut OneEuroFilter,
     ramp: &mut RampLimiter,
+    dt_s: f32,
 ) -> (f32, f32) {
     if !tuning.enabled {
         filter.reset();
@@ -1417,7 +1461,7 @@ fn process_pedal_axis(
     value = apply_smoothing(filter, value, tuning.smoothing);
     let pre_ramp = value;
     (
-        ramp.update(value, DT_S, tuning.press_ms, tuning.release_ms),
+        ramp.update(value, dt_s, tuning.press_ms, tuning.release_ms),
         pre_ramp,
     )
 }
@@ -1687,30 +1731,31 @@ mod tests {
 
     #[test]
     fn factory_defaults_match_p2_tuning_defaults() {
-        // v2.0.21 P2 factory defaults (new installs + 1-tap reset):
+        // v2.0.22 C1 factory defaults (new installs + 1-tap reset):
         // steering 360° lock (scale 0.4) with no smoothing, throttle
-        // press 100 / release 50, brake press 0 (instant) / release
-        // 50 with progressive curve 1.3 (strength 0.3), clutch press
-        // 50 / release 300 with 15% slip zone, handbrake press 0
-        // instant, shifter lockout 50 ms, horn 400 ms momentary,
-        // deadzone 0.02 everywhere (noisy 50k pots must not drift).
+        // press 0 / release 0 (instant), brake press 0 (instant) /
+        // release 25 with progressive curve 1.3 (strength 0.3),
+        // clutch press 50 / release 50 with 15% slip zone, handbrake
+        // press 0 instant, shifter lockout 50 ms, horn 400 ms
+        // momentary, deadzone 0.02 everywhere (noisy 50k pots must
+        // not drift).
         let plan = super::PipelinePlan::default();
         assert_eq!(plan.steering.scale, 0.4);
         assert_eq!(plan.steering.scale_left, 0.4);
         assert_eq!(plan.steering.scale_right, 0.4);
         assert_eq!(plan.steering.smoothing, 0.0);
         assert_eq!(plan.steering.deadzone, 0.02);
-        assert_eq!(plan.accelerator.press_ms, 100.0);
-        assert_eq!(plan.accelerator.release_ms, 50.0);
+        assert_eq!(plan.accelerator.press_ms, 0.0);
+        assert_eq!(plan.accelerator.release_ms, 0.0);
         assert_eq!(plan.accelerator.deadzone, 0.02);
         assert_eq!(plan.brake.press_ms, 0.0);
-        assert_eq!(plan.brake.release_ms, 50.0);
+        assert_eq!(plan.brake.release_ms, 25.0);
         assert_eq!(plan.brake.curve_strength, 0.3);
         assert_eq!(plan.brake.saturation, 1.0);
         assert_eq!(plan.brake.deadzone, 0.02);
         assert!(!plan.clutch.enabled);
         assert_eq!(plan.clutch.press_ms, 50.0);
-        assert_eq!(plan.clutch.release_ms, 300.0);
+        assert_eq!(plan.clutch.release_ms, 50.0);
         assert_eq!(plan.clutch.bite_width, 0.15);
         assert_eq!(plan.handbrake.press_ms, 0.0);
         assert_eq!(plan.shifter.shift_lockout_ms, 50.0);
@@ -1962,6 +2007,62 @@ mod tests {
             last = out.accelerator;
         }
         assert!(approx(last, 0.0));
+    }
+
+    #[test]
+    fn ramp_uses_measured_wall_clock_dt_not_fixed_tick() {
+        // v2.0.22 C1(b): a 50 ms clutch release ramp advances
+        // 0.16 per frame at the measured 8 ms arrival spacing —
+        // not 0.10 per frame as the fixed 5 ms tick would give.
+        // At p99 spacing the old fixed-dt ramp stretched ~60%.
+        let mut plan = plain_plan();
+        plan.clutch.press_ms = 50.0;
+        plan.clutch.release_ms = 50.0;
+        let mut pipe = ProcessingPipeline::new(plan);
+        let out = pipe.process_with_gap_dt(&frame(&[(3, 300)], &[], 0), 0, 0.005);
+        assert!(approx(out.clutch, 0.0)); // first sample: baseline
+        // Press: 10 ticks at +0.10 (5 ms dt, 50 ms ramp) reach 1.0.
+        let mut last = 0.0;
+        for _ in 0..10 {
+            let out = pipe.process_with_gap_dt(&frame(&[(3, 3300)], &[], 0), 0, 0.005);
+            last = out.clutch;
+        }
+        assert!(approx(last, 1.0));
+        // Release at the measured 8 ms spacing: -0.16 in one
+        // frame — the fixed 5 ms tick would give only -0.10.
+        let out = pipe.process_with_gap_dt(&frame(&[(3, 300)], &[], 0), 0, 0.008);
+        assert!(
+            approx(out.clutch, 0.84),
+            "8 ms dt on a 50 ms release ramp: {}",
+            out.clutch
+        );
+        // A stalled frame (dt capped at 20 ms) does NOT complete
+        // the 50 ms ramp in one step: -0.40 from 0.84 → 0.44. The
+        // output slews to the live value instead of jumping to it.
+        let out = pipe.process_with_gap_dt(&frame(&[(3, 300)], &[], 0), 0, 0.5);
+        assert!(
+            approx(out.clutch, 0.44),
+            "stall dt capped at 20 ms: {}",
+            out.clutch
+        );
+    }
+
+    #[test]
+    fn module_tuning_default_ramps_are_instant() {
+        // v2.0.22 C1(a): the legacy 150/100 ms struct default is
+        // gone — any path bypassing the per-module defaults gets
+        // instant ramps, never the slow legacy ones.
+        let tuning = super::ModuleTuning::default();
+        assert_eq!(tuning.press_ms, 0.0);
+        assert_eq!(tuning.release_ms, 0.0);
+        // …and a non-finite ramp sanitizes to instant, not 150/100.
+        let tuning = super::ModuleTuning {
+            press_ms: f32::NAN,
+            release_ms: f32::NAN,
+            ..super::ModuleTuning::default()
+        };
+        assert_eq!(tuning.sanitized().press_ms, 0.0);
+        assert_eq!(tuning.sanitized().release_ms, 0.0);
     }
 
     #[test]

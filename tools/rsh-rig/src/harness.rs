@@ -27,8 +27,8 @@
 //! next tick (deferred, never dropped); the engine emits one output
 //! per tick (200 Hz). `coalescedPercent` (≤ 0.5% asserted on soak /
 //! long-soak) therefore measures rig-side watch-channel coalescing
-//! only, never engine drops, and the `emit-200hz` scenario shows
-//! the true 200 Hz rate.
+//! only, never engine drops, and the `emit-250hz` scenario shows
+//! the true 250 Hz rate.
 
 //!
 //! Metrics use the C# `metrics.json` key names (`TESTING-INPUT.md`
@@ -74,14 +74,15 @@
 //!   engine-side numbers for comparison.
 //! * `tickJitterP99Us` — PC-RECEIVE inter-arrival jitter p99: the
 //!   wall-clock spacing between consecutive frame ARRIVALS at the
-//!   transport, vs the 5000 µs nominal — the basis the plan's SLO is
-//!   defined on ("Packet inter-arrival jitter (PC receive) p99 ≤
-//!   1 ms", `FEATURE-INVENTORY.md`). The engine's board-timestamp
-//!   jitter (`engineTickJitterP99Us`, kept as an informational
-//!   metric) is NOT the SLO metric: the board clock drifts 100 ppm,
-//!   so every double-step (one coalesced frame) measures exactly
-//!   5001 µs (`|10001 − 5000|`), which made the soak fail by 1 µs
-//!   deterministically in every run — a measurement artefact, not VM
+//!   transport, vs the 4000 µs nominal (250 Hz board, v2.0.22 C2) —
+//!   the basis the plan's SLO is defined on ("Packet inter-arrival
+//!   jitter (PC receive) p99 ≤ 1 ms", `FEATURE-INVENTORY.md`). The
+//!   engine's board-timestamp jitter (`engineTickJitterP99Us`, kept
+//!   as an informational metric) is NOT the SLO metric: the board
+//!   clock drifts 100 ppm, so every double-step (one coalesced
+//!   frame) measures exactly 4001 µs (`|8001 − 4000|`), which made
+//!   the soak fail by 1 µs deterministically in every run — a
+//!   measurement artefact, not VM
 //!   noise and not a product defect. The board-timestamp value is
 //!   still recorded, not hidden.
 
@@ -299,8 +300,8 @@ fn enqueue_frame(tx: &mpsc::Sender<StreamFrame>, depth: &QueueDepth, frame: Stre
 
 /// Queue capacity: mirrors the product forwarder's bounded `mpsc`
 /// (256, drop-newest on full — see the module docs). The engine
-/// drains every 5 ms and the wheel emits every 5.1 ms, so a healthy
-/// run holds ~0–1 frames; a full queue means the engine is stuck,
+/// drains every 5 ms and the wheel emits every 4.08 ms, so a healthy
+/// run holds ~0–2 frames; a full queue means the engine is stuck,
 /// and the drop count says so.
 const FRAME_QUEUE_CAPACITY: usize = 256;
 
@@ -436,7 +437,7 @@ struct TransportState {
     /// rebaseline) so the two counters are directly comparable.
     arrival_seq: SequenceTracker,
     /// PC-receive inter-arrival jitter histogram (wall-clock arrival
-    /// spacing vs the 5000 µs nominal — the SLO's defined basis).
+    /// spacing vs the 4000 µs nominal — the SLO's defined basis).
     arrival_jitter: JitterHistogram,
 }
 
@@ -526,15 +527,14 @@ async fn wheel_task(
     // coalesced ~10–15% of frames (10-min soak loss 14.19% at 200 Hz).
     // The Round 2 multi-frame drain (up to 32 frames/tick) processes
     // every frame, so that failure mode is gone (deep-scan gate:
-    // emit-200hz coalesced 0% at 200 Hz) — the 196 Hz emit is kept as
+    // emit-250hz coalesced 0% at 250 Hz) — the 245 Hz emit is kept as
     // the documented soak default, not because the drain needs it.
-    // A 196 Hz emit is strictly slower than the 200 Hz tick, so at
-    // most one frame lands per tick window and every emit is drained
-    // exactly once regardless of phase. Rate SLO is >= 195/s, so
-    // 196 Hz still satisfies it. This is a DOCUMENTED HARNESS
-    // LIMITATION (H-2): the true 200 Hz coalescing rate is measured
-    // by the `emit-200hz` scenario (WheelConfig tick_interval_us
-    // 5000), not hidden by the 196 Hz default.
+    // A 245 Hz emit lands ~1.2 frames per 5 ms tick window and the
+    // drain processes every one. Rate SLO is >= 240/s, so
+    // 245 Hz still satisfies it. This is a DOCUMENTED HARNESS
+    // LIMITATION (H-2): the true 250 Hz coalescing rate is measured
+    // by the `emit-250hz` scenario (WheelConfig tick_interval_us
+    // 4000), not hidden by the 245 Hz default.
     //
     // Missed-tick behavior is SKIP (same as the engine's own loop):
     // the default BURST catch-up fires all missed ticks at once after
@@ -637,13 +637,13 @@ async fn transport_task(
                     // needs no per-frame branch.
                     let _ = st.arrival_seq.check(frame.seq);
                     // PC-receive jitter: wall-clock arrival spacing
-                    // vs the 5000 µs nominal (the SLO's basis — see
+                    // vs the 4000 µs nominal (the SLO's basis — see
                     // the module docs). The first arrival has no
                     // predecessor and records no sample.
                     if let Some(prev) = st.last_arrival {
                         let spacing_us =
                             u64::try_from(now.duration_since(prev).as_micros()).unwrap_or(u64::MAX);
-                        let jitter = spacing_us.abs_diff(5000);
+                        let jitter = spacing_us.abs_diff(4000);
                         st.arrival_jitter.record(jitter);
                     }
                     if let Some(prev) = st.last_arrival

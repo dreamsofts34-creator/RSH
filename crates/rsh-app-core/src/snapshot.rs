@@ -102,6 +102,27 @@ pub struct EngineStats {
     /// in a single tick.
     #[serde(default)]
     pub frames_per_tick_max: u32,
+    /// Latest board `maxCycleUs` in µs (v2.0.22, 1 s windowed max):
+    /// the per-cycle cost the board send-rate decision is gated on.
+    /// `0` until the first status packet.
+    #[serde(default)]
+    pub max_cycle_us: u16,
+    /// Board `overruns` accumulated across status packets (v2.0.22,
+    /// reboot-safe): sample cycles whose work exceeded the period.
+    #[serde(default)]
+    pub overruns: u64,
+    /// Latest board governor level (v2.0.22, 0 = full rate).
+    #[serde(default)]
+    pub governor: u8,
+    /// PC-side sequence gaps (v2.0.22): stream sequences the PC saw
+    /// skipped — the air/PC half of the loss split.
+    #[serde(default)]
+    pub pc_seq_gaps: u64,
+    /// Air loss (v2.0.22 C4): PC gap increments − board `seqGap` /
+    /// `txFail` increments since the first status packet. `0` until
+    /// the first status packet anchors the baseline.
+    #[serde(default)]
+    pub air_seq_gaps: u64,
 }
 
 /// Pedal positions in a snapshot, 0..1 (`clutch` is `None` when the
@@ -285,6 +306,11 @@ pub fn build_engine_stats(metrics: &EngineMetrics, loop_hz: Option<f64>) -> Engi
         stale_dropped: metrics.stale_dropped,
         outputs_sent: metrics.outputs_sent,
         frames_per_tick_max: metrics.frames_per_tick_max,
+        max_cycle_us: metrics.max_cycle_us,
+        overruns: metrics.overruns,
+        governor: metrics.governor,
+        pc_seq_gaps: metrics.pc_seq_gaps,
+        air_seq_gaps: metrics.air_seq_gaps().unwrap_or(0),
     }
 }
 
@@ -309,6 +335,11 @@ pub fn build_engine_stats_cached(metrics: &mut EngineMetrics, loop_hz: Option<f6
         stale_dropped: metrics.stale_dropped,
         outputs_sent: metrics.outputs_sent,
         frames_per_tick_max: metrics.frames_per_tick_max,
+        max_cycle_us: metrics.max_cycle_us,
+        overruns: metrics.overruns,
+        governor: metrics.governor,
+        pc_seq_gaps: metrics.pc_seq_gaps,
+        air_seq_gaps: metrics.air_seq_gaps().unwrap_or(0),
     }
 }
 
