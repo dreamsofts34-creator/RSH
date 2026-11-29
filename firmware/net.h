@@ -43,6 +43,7 @@ size_t net_serial_ping(const uint8_t *req, int len, uint8_t *reply_out);  // pin
 void net_serial_after_reply();  // reply bhejne KE BAAD deferred actions (REBOOT/SET_PASSWORD)
 uint32_t net_tx_fail_count();        // F3: boot se failed UDP transmissions
 uint32_t net_tx_sent_count();        // F3: boot se kamyab UDP transmissions
+bool net_ap_ht20();                  // C8 (v2.0.22): last HT20 readback — true = AP bandwidth HT20 confirmed
 int8_t net_rssi_dbm();               // Strongest associated station ka RSSI (dBm, R3-FW-09 — PC ka nahi); -128 = unknown
 uint8_t net_channel();               // current SoftAP channel (0 = AP down)
 void net_set_stream_busy(bool busy); // ping drop-when-busy ke liye (stream loop peeche ho)

@@ -49,7 +49,7 @@ static bool i2cBusStarted = false;
 // F-01 (polish round): I2C poll backoff — lagatar fail hone par bus ko
 // har cycle hammer karne ke bajaye 500 ms skip karo, aur backoff lagte
 // hi ek dafa bus recovery (9 SCL pulses + STOP) chalao. Ek mara hua
-// device warna har 5 ms cycle mein Wire timeout khata (sample task
+// device warna har 4 ms cycle mein Wire timeout khata (sample task
 // stall -> 5 s task WDT -> reboot loop).
 static uint8_t i2cFailStreak = 0;
 static uint32_t i2cBackoffUntilMs = 0;
@@ -127,7 +127,7 @@ static void i2c_bus_ensure_(void) {
   if (need && !i2cBusStarted) {
     Wire.begin(21, 22);     // SDA GPIO21, SCL GPIO22 (validator R-L9)
     Wire.setClock(400000);  // Fast mode — AS5600 + ADS1115 dono support
-                            // karte hain; sample cycle (5 ms) mein I2C
+                            // karte hain; sample cycle (4 ms) mein I2C
                             // cost ~0.25 ms rehta hai (100 kHz par ~1 ms)
     Wire.setTimeout(5);     // F-01: I2C transaction 5 ms se zyada block
                             // na kare (sample task + 5 s task WDT)
@@ -282,7 +282,11 @@ static uint16_t read_steering_once() {
 static uint16_t avg_steering() {
   (void)read_steering_once();   // channel switch ke baad pehli conversion
                                 // pichle channel ki taraf bias hoti hai —
-                                // dummy read discard karo (audit fix)
+                                // dummy read discard karo (audit fix).
+                                // v2.0.22 C9 DEFERRED: ye dummy hatana
+                                // noise re-check mangta hai — rig real
+                                // ESP32 ADC channel-switch bias model
+                                // nahi karta, is liye blind delete mana hai.
   uint8_t n = governor.steerSamples();
   if (n > STEER_SAMPLES) n = STEER_SAMPLES;   // buffer kabhi overflow na ho
                                               // (governor aur config ka
@@ -297,6 +301,7 @@ static uint16_t avg_steering() {
 static uint16_t avg_pedal(uint8_t pin, bool analogMode, uint16_t &lastDiag) {
   if (!rsh_pedal_should_read(analogMode, pedalCycle)) return lastDiag;
   (void)analogRead(pin);        // dummy read — channel-switch bias discard
+                                // (v2.0.22 C9 DEFERRED — upar dekho).
   uint8_t n = governor.pedalSamples();
   if (n < 1) n = 1;                       // divide-by-zero ka koi rasta na ho
   if (n > PEDAL_SAMPLES) n = PEDAL_SAMPLES;

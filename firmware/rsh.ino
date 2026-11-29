@@ -508,10 +508,14 @@ static uint8_t sample_once_(RshSampleMailbox *frame, uint32_t nowMs,
                             InputSample *sample_out) {
   if (!frame) return 0;
   memset(frame, 0, sizeof(*frame));
+  // C3 (v2.0.22): timestamp ADC sweep se PEHLE — pehle ye read ke
+  // baad liya jata tha ("midpoint" comment ke bawajood), to steering
+  // value tsUs se poora cycle (~2.3-3.2 ms) purani hoti thi aur app
+  // age numbers physical age se kam batate the. Ab tsUs sweep-start
+  // hai; baqi age sweep duration + transit hai, chhupa hua nahi.
+  uint32_t tsUs = micros();
   InputSample s = inputs_read();
   if (sample_out) *sample_out = s;
-  // F4/D13: timestamp ADC read ke BAAD (midpoint).
-  uint32_t tsUs = micros();
   // D-5: HORN_TEST active ho to horn bit set karo (synthetic press).
   if (net_horn_test_active(nowMs)) s.buttons |= RSH_BTN_HORN;
 
@@ -608,14 +612,14 @@ static void sample_send_frame_(const RshSampleMailbox *frame) {
 
 #if RSH_SAMPLE_TASK
 // F-06: dedicated sampling task (core 1, loop task se zyada priority).
-// vTaskDelayUntil se 5 ms (governor level 3 par 10 ms) period. NVS /
+// vTaskDelayUntil se 4 ms (governor level 3 par 10 ms) period. NVS /
 // WebServer / net_poll loop task mein rehte hain — un ka stall sampling
 // ko nahi rokta. Cycle timing (overrun/maxCycle) task khud napta hai;
 // loop task status packet mein wahi numbers parhta hai.
 static void sample_task_fn(void *arg) {
   (void)arg;
   // DS-64: sampling task ko bhi task watchdog mein subscribe karo
-  // (loop task ki tarah) — 5 ms cycle par feed hota hai, stall ho to
+  // (loop task ki tarah) — 4 ms cycle par feed hota hai, stall ho to
   // WDT reset karega. Subscribe fail ho to feed no-op hai.
   esp_task_wdt_add(NULL);
   TickType_t lastWake = xTaskGetTickCount();
@@ -839,7 +843,7 @@ void loop() {
     // F-06 task mode: sampling task karta hai; yahan sirf mailbox drain
     // + send (WiFiUDP loop task mein hi — thread-safe nahi).
     RshSampleMailbox frame;
-    // PERF P2-5 (v2.0.13 polish; v2.0.21 F6): mailbox frame har 5 ms aata
+    // PERF P2-5 (v2.0.13 polish; v2.0.21 F6): mailbox frame har 4 ms aata
     // hai — PC active ho to delay(1) (frame mile ya na mile), taake
     // sample -> UDP send mein 0-1 ms ho (pehle idle par delay(4) tha —
     // frame ka 4 ms tak intezar, jitter ka aik zariya). PC na ho to

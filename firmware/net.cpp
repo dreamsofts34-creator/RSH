@@ -30,6 +30,7 @@ static uint32_t lastPcChangeMs = 0;
 static uint32_t lastHelloReplyMs = 0;
 static uint8_t lastHelloProto = 0;   // aakhri HELO ka proto (0x01 legacy / 0x02 v2)
 static uint8_t currentChannel = 0;
+static bool apHt20_ = false;       // C8 (v2.0.22): last HT20 readback result
 static uint8_t forcedChannel = 0;    // rescan ne chuna ho to (dobara scan nahi)
 static uint32_t lastScanMs = 0;
 static uint32_t lastSwitchMs = 0;
@@ -166,6 +167,7 @@ static uint64_t net_micros64() {
 uint32_t net_tx_fail_count() { return txStats.tx_fail; }
 uint32_t net_tx_sent_count() { return txStats.sent; }
 uint8_t net_channel() { return currentChannel; }
+bool net_ap_ht20() { return apHt20_; }
 void net_set_stream_busy(bool busy) { streamBusy = busy; }
 uint32_t net_ping_dropped_count() { return pingDropped; }
 
@@ -294,7 +296,20 @@ static void net_retry_ap_restart_() {
 // esp_wifi_set_bandwidth(wifi_interface_t, wifi_bandwidth_t),
 // WIFI_IF_AP / WIFI_BW_HT20 — esp_wifi.h (Arduino core 6.9.0 / IDF 4.4).
 static void net_apply_ap_radio_() {
-  (void)esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+  // C8 (v2.0.22): HT20 readback — set ka return pehle discard hota
+  // tha, is liye HT20 asal mein laga ya nahi, koi saboot nahi tha.
+  // Readback har AP (re)start par hota hai (boot/rescan/password
+  // restart — sab yahin se guzarte hain); natija diag ring log mein
+  // (GET_DIAG se app tak) aur net_ap_ht20() getter mein milta hai.
+  // Best-effort hi rehta hai: fail ho to AP phir bhi up rehta hai
+  // (default bandwidth par), sirf event value batata hai ke HT20
+  // nahi laga (1 = mismatch, 2 = get call fail).
+  esp_err_t setErr = esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+  wifi_bandwidth_t bw = WIFI_BW_HT20;
+  esp_err_t getErr = esp_wifi_get_bandwidth(WIFI_IF_AP, &bw);
+  apHt20_ = (setErr == ESP_OK && getErr == ESP_OK && bw == WIFI_BW_HT20);
+  rsh_diag_record_global(
+      RSH_DIAG_AP_BW, getErr != ESP_OK ? 2 : (apHt20_ ? 0 : 1), millis());
 }
 
 // AP + sockets ek channel par shuru karo. AP KHULA hai jab koi password
