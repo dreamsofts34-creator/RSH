@@ -82,6 +82,22 @@ export component DiagnosticsDrawer inherits FocusScope {
     in property <string> loop-rate-text: "—";
     in property <string> tx-failures-text: "—";
     in property <string> seq-gaps-text: "—";
+    // v2.0.22: board cycle values + the PC half of the loss split.
+    // "—" until the first status packet arrives (max-cycle 0 is
+    // the no-telemetry sentinel — a real cycle is never 0 µs).
+    in property <string> max-cycle-text: "—";
+    in property <string> overruns-text: "—";
+    in property <string> governor-text: "—";
+    in property <string> pc-seq-gaps-text: "—";
+    // v2.0.22 C4 (continued): the hidden F4 stats, surfaced —
+    // arrival-gap max, output latency, frames received, stale
+    // dropped — plus the computed air loss (PC gaps minus board
+    // loss since the first status packet).
+    in property <string> arrival-gap-max-text: "—";
+    in property <string> output-latency-text: "—";
+    in property <string> frames-received-text: "—";
+    in property <string> stale-dropped-text: "—";
+    in property <string> air-seq-gaps-text: "—";
     // DS-82: frame-time histogram (this UI) + IPC dispatch latency
     // (the daemon); "—" until measured.
     in property <string> frame-p50-text: "—";
@@ -190,17 +206,46 @@ export component DiagnosticsDrawer inherits FocusScope {
                     HorizontalLayout {
                         spacing: 12px;
                         StatCell { horizontal-stretch: 1; label: "Loop rate"; value: loop-rate-text; }
-                        StatCell { horizontal-stretch: 1; label: "TX failures"; value: tx-failures-text; bad: tx-failures-text != "0" && tx-failures-text != "—"; }
-                        StatCell { horizontal-stretch: 1; label: "Sequence gaps"; value: seq-gaps-text; bad: seq-gaps-text != "0" && seq-gaps-text != "—"; }
+                        StatCell { horizontal-stretch: 1; label: "Board TX failures"; value: tx-failures-text; bad: tx-failures-text != "0" && tx-failures-text != "—"; }
+                        StatCell { horizontal-stretch: 1; label: "Board seq gaps"; value: seq-gaps-text; bad: seq-gaps-text != "0" && seq-gaps-text != "—"; }
                     }
                     // F4 (v2.0.21 Phase 0): the PC-side measures —
-                    // arrival gap p99 + age-at-output p99. The
-                    // third cell is a spacer so the two values sit
-                    // in the same columns as the rows above.
+                    // arrival gap p99 + age-at-output p99. The third
+                    // cell is the PC half of the loss split (v2.0.22):
+                    // gaps the PC itself saw in the stream, against
+                    // the board-side counters in the row above.
                     HorizontalLayout {
                         spacing: 12px;
                         StatCell { horizontal-stretch: 1; label: "Arrival gap (p99)"; value: arrival-gap-text; bad: stats-bad; }
                         StatCell { horizontal-stretch: 1; label: "Age at output (p99)"; value: age-at-output-text; bad: stats-bad; }
+                        StatCell { horizontal-stretch: 1; label: "PC seq gaps"; value: pc-seq-gaps-text; bad: pc-seq-gaps-text != "0" && pc-seq-gaps-text != "—"; }
+                    }
+                    // v2.0.22 C4: the hidden F4 stats, surfaced —
+                    // worst stall, pipeline+driver cost, and the
+                    // frame counters behind the loss window.
+                    HorizontalLayout {
+                        spacing: 12px;
+                        StatCell { horizontal-stretch: 1; label: "Arrival gap (max)"; value: arrival-gap-max-text; bad: stats-bad; }
+                        StatCell { horizontal-stretch: 1; label: "Output latency (p99)"; value: output-latency-text; }
+                        StatCell { horizontal-stretch: 1; label: "Frames received"; value: frames-received-text; }
+                    }
+                    // v2.0.22: board cycle — the per-cycle cost the
+                    // send-rate decision is gated on (max over the
+                    // last second). Loss split, plainly: PC gaps ≫
+                    // board loss ⇒ loss is in the air / on the PC;
+                    // board loss ≫ PC gaps ⇒ the board drops frames.
+                    Text { text: "Board cycle & loss split"; font-size: Theme.fs-card; font-weight: 600; color: Theme.text; }
+                    Text { text: "PC gaps ≫ board loss ⇒ loss is in the air. Board loss ≫ PC gaps ⇒ the board drops frames."; font-size: Theme.fs-hint; color: Theme.faint; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        StatCell { horizontal-stretch: 1; label: "Max cycle"; value: max-cycle-text; }
+                        StatCell { horizontal-stretch: 1; label: "Board overruns"; value: overruns-text; bad: overruns-text != "0" && overruns-text != "—"; }
+                        StatCell { horizontal-stretch: 1; label: "Governor"; value: governor-text; bad: governor-text != "L0" && governor-text != "—"; }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        StatCell { horizontal-stretch: 1; label: "Air seq gaps"; value: air-seq-gaps-text; bad: air-seq-gaps-text != "0" && air-seq-gaps-text != "—"; }
+                        StatCell { horizontal-stretch: 1; label: "Stale dropped"; value: stale-dropped-text; bad: stale-dropped-text != "0" && stale-dropped-text != "—"; }
                         Rectangle { horizontal-stretch: 1; }
                     }
                     // DS-82: frame-time histogram (this UI, last

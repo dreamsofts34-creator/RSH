@@ -769,6 +769,13 @@ mod tests {
                 frames_per_tick_max: 2,
                 seq_gap: 7,
                 tx_fail: 3,
+                // v2.0.22: board cycle values + PC-side gaps (canned,
+                // like the rest of this stub).
+                max_cycle_us: 2140,
+                overruns: 5,
+                governor: 0,
+                pc_seq_gaps: 2,
+                air_seq_gaps: 0,
                 ipc_p50_ms: None,
                 ipc_p99_ms: None,
                 ipc_per_method_ms: Vec::new(),

@@ -6057,19 +6057,19 @@ impl Ctx {
     /// Reset all three pedals to the Normal preset + defaults (v2.0.19,
     /// F4 — 1-tap reset): one `TuningPush` job sets all three records,
     /// so the duplicate-start rule cannot swallow the 2nd/3rd push.
-    /// Defaults mirror the sync fallbacks (v2.0.21 P2/F7): curve
+    /// Defaults mirror the sync fallbacks (v2.0.22 C1): curve
     /// 1.0 / 1.3 / 1.0, deadzone 2% (kills pot idle drift — the old
     /// 0% let a noisy 50k pot wander), bite 0, slip zone 15%, brake
-    /// force 100%, ramps 100/50 ms (throttle), 0/50 ms (brake —
-    /// instant bite), 50/300 ms (clutch), saturation 100% (full
+    /// force 100%, ramps 0/0 ms (throttle, instant), 0/25 ms (brake —
+    /// instant bite), 50/50 ms (clutch), saturation 100% (full
     /// travel), combined pedals off.
     fn reset_pedals_defaults(&self, win: &MainWindow) {
         let api = self.api();
         let mut throttle = api.get_tuning("throttle");
         throttle.curve = 1.0;
         throttle.deadzone = 2.0;
-        throttle.press_ms = Some(100.0);
-        throttle.release_ms = Some(50.0);
+        throttle.press_ms = Some(0.0);
+        throttle.release_ms = Some(0.0);
         throttle.combine_pedals = Some(false);
         throttle.max_mv = self.throttle_saturation_max_mv(&throttle, 100.0);
         let mut brake = api.get_tuning("brake");
@@ -6078,14 +6078,14 @@ impl Ctx {
         brake.bite_point = Some(0.0);
         brake.saturation = Some(1.0);
         brake.press_ms = Some(0.0);
-        brake.release_ms = Some(50.0);
+        brake.release_ms = Some(25.0);
         let mut clutch = api.get_tuning("clutch");
         clutch.curve = 1.0;
         clutch.deadzone = 2.0;
         clutch.bite_point = Some(0.0);
         clutch.bite_width = Some(0.15);
         clutch.press_ms = Some(50.0);
-        clutch.release_ms = Some(300.0);
+        clutch.release_ms = Some(50.0);
         let records = [throttle, brake, clutch];
         self.run_generic_job(
             win,
@@ -6482,8 +6482,8 @@ impl Ctx {
     /// Write one pedal card's Advanced ramp/curve slider props from
     /// a record (Workstream C): the own curve slider (continuous —
     /// not just the Feel chips), tip-in / lift-off ramps (throttle,
-    /// defaults 100/50 ms), initial bite (brake, default 50 ms),
-    /// clutch release (default 300 ms). Split out of
+    /// defaults 0/0 ms, instant — v2.0.22 C1), initial bite (brake,
+    /// default 0 ms), clutch release (default 50 ms). Split out of
     /// [`Self::sync_pedal_module_props`] so that function stays
     /// under the 100-line clippy limit.
     fn sync_pedal_ramp_curve_props(win: &MainWindow, index: usize, record: &TuningSettings) {
@@ -6496,14 +6496,14 @@ impl Ctx {
                 set_if_changed(win.get_throttle_curve_text(), text.into(), |v| {
                     win.set_throttle_curve_text(v);
                 });
-                let (frac, text) = ramp_frac_text(record.press_ms.unwrap_or(100.0), 500.0);
+                let (frac, text) = ramp_frac_text(record.press_ms.unwrap_or(0.0), 500.0);
                 set_if_changed(win.get_throttle_press_ms_value(), frac, |v| {
                     win.set_throttle_press_ms_value(v);
                 });
                 set_if_changed(win.get_throttle_press_ms_text(), text.into(), |v| {
                     win.set_throttle_press_ms_text(v);
                 });
-                let (frac, text) = ramp_frac_text(record.release_ms.unwrap_or(50.0), 500.0);
+                let (frac, text) = ramp_frac_text(record.release_ms.unwrap_or(0.0), 500.0);
                 set_if_changed(win.get_throttle_release_ms_value(), frac, |v| {
                     win.set_throttle_release_ms_value(v);
                 });
@@ -6518,7 +6518,7 @@ impl Ctx {
                 set_if_changed(win.get_brake_curve_text(), text.into(), |v| {
                     win.set_brake_curve_text(v);
                 });
-                let (frac, text) = ramp_frac_text(record.press_ms.unwrap_or(50.0), 300.0);
+                let (frac, text) = ramp_frac_text(record.press_ms.unwrap_or(0.0), 300.0);
                 set_if_changed(win.get_brake_press_ms_value(), frac, |v| {
                     win.set_brake_press_ms_value(v);
                 });
@@ -6533,7 +6533,7 @@ impl Ctx {
                 set_if_changed(win.get_clutch_curve_text(), text.into(), |v| {
                     win.set_clutch_curve_text(v);
                 });
-                let (frac, text) = ramp_frac_text(record.release_ms.unwrap_or(300.0), 1000.0);
+                let (frac, text) = ramp_frac_text(record.release_ms.unwrap_or(50.0), 1000.0);
                 set_if_changed(win.get_clutch_release_ms_value(), frac, |v| {
                     win.set_clutch_release_ms_value(v);
                 });
@@ -8129,6 +8129,73 @@ impl Ctx {
                     stats.seq_gap.to_string().into(),
                     |v| win.set_diag_seq_gaps_text(v),
                 );
+                // v2.0.22: board cycle values + the PC half of the
+                // loss split. Max cycle 0 = no status packet yet
+                // ("—"); a real cycle is never 0 µs. Overruns / PC
+                // gaps 0 is a real healthy value, so it shows as 0.
+                set_if_changed(
+                    win.get_diag_max_cycle_text(),
+                    if stats.max_cycle_us == 0 {
+                        "—".to_string()
+                    } else {
+                        format!("{} µs", stats.max_cycle_us)
+                    }
+                    .into(),
+                    |v| win.set_diag_max_cycle_text(v),
+                );
+                set_if_changed(
+                    win.get_diag_overruns_text(),
+                    stats.overruns.to_string().into(),
+                    |v| win.set_diag_overruns_text(v),
+                );
+                set_if_changed(
+                    win.get_diag_governor_text(),
+                    format!("L{}", stats.governor).into(),
+                    |v| win.set_diag_governor_text(v),
+                );
+                set_if_changed(
+                    win.get_diag_pc_seq_gaps_text(),
+                    stats.pc_seq_gaps.to_string().into(),
+                    |v| win.set_diag_pc_seq_gaps_text(v),
+                );
+                // v2.0.22 C4: the hidden F4 stats, surfaced — worst
+                // stall, pipeline+driver cost, frame counters — plus
+                // the computed air loss. Arrival-gap max 0 = no
+                // frames yet ("—"); output latency is "—" until the
+                // first measured send.
+                set_if_changed(
+                    win.get_diag_arrival_gap_max_text(),
+                    if stats.arrival_gap_ms_max == 0.0 {
+                        "—".to_string()
+                    } else {
+                        format!("{:.0} ms", stats.arrival_gap_ms_max)
+                    }
+                    .into(),
+                    |v| win.set_diag_arrival_gap_max_text(v),
+                );
+                set_if_changed(
+                    win.get_diag_output_latency_text(),
+                    stats
+                        .output_latency_ms
+                        .map_or_else(|| "—".to_string(), |v| format!("{v:.2} ms"))
+                        .into(),
+                    |v| win.set_diag_output_latency_text(v),
+                );
+                set_if_changed(
+                    win.get_diag_frames_received_text(),
+                    stats.frames_received.to_string().into(),
+                    |v| win.set_diag_frames_received_text(v),
+                );
+                set_if_changed(
+                    win.get_diag_stale_dropped_text(),
+                    stats.stale_dropped.to_string().into(),
+                    |v| win.set_diag_stale_dropped_text(v),
+                );
+                set_if_changed(
+                    win.get_diag_air_seq_gaps_text(),
+                    stats.air_seq_gaps.to_string().into(),
+                    |v| win.set_diag_air_seq_gaps_text(v),
+                );
                 // DS-82: IPC dispatch latency (the daemon, all
                 // methods). "—" until measured — never a fake 0.
                 set_if_changed(
@@ -8172,6 +8239,33 @@ impl Ctx {
             });
             set_if_changed(win.get_diag_seq_gaps_text(), "—".into(), |v| {
                 win.set_diag_seq_gaps_text(v);
+            });
+            set_if_changed(win.get_diag_max_cycle_text(), "—".into(), |v| {
+                win.set_diag_max_cycle_text(v);
+            });
+            set_if_changed(win.get_diag_overruns_text(), "—".into(), |v| {
+                win.set_diag_overruns_text(v);
+            });
+            set_if_changed(win.get_diag_governor_text(), "—".into(), |v| {
+                win.set_diag_governor_text(v);
+            });
+            set_if_changed(win.get_diag_pc_seq_gaps_text(), "—".into(), |v| {
+                win.set_diag_pc_seq_gaps_text(v);
+            });
+            set_if_changed(win.get_diag_arrival_gap_max_text(), "—".into(), |v| {
+                win.set_diag_arrival_gap_max_text(v);
+            });
+            set_if_changed(win.get_diag_output_latency_text(), "—".into(), |v| {
+                win.set_diag_output_latency_text(v);
+            });
+            set_if_changed(win.get_diag_frames_received_text(), "—".into(), |v| {
+                win.set_diag_frames_received_text(v);
+            });
+            set_if_changed(win.get_diag_stale_dropped_text(), "—".into(), |v| {
+                win.set_diag_stale_dropped_text(v);
+            });
+            set_if_changed(win.get_diag_air_seq_gaps_text(), "—".into(), |v| {
+                win.set_diag_air_seq_gaps_text(v);
             });
             set_if_changed(win.get_diag_ipc_p50_text(), "—".into(), |v| {
                 win.set_diag_ipc_p50_text(v);

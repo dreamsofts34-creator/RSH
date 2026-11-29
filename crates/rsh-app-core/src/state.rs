@@ -164,7 +164,7 @@ use rsh_engine::calibration::{
     validate_steering_range,
 };
 use rsh_engine::engine::{
-    EngineReport, OutputSink, PacketSource, SinkError, StopHandle, WheelEngine,
+    EngineReport, OutputSink, PacketSource, SharedPingSender, SinkError, StopHandle, WheelEngine,
 };
 use rsh_engine::metrics::EngineMetrics;
 use rsh_engine::pipeline::OutputState as PipelineOutputState;
@@ -194,6 +194,7 @@ use rsh_profiles::watcher::{
 };
 use rsh_protocol::config::ConfigBlob;
 use rsh_protocol::control::LedTestPattern;
+use rsh_protocol::ping::PingFrame;
 use rsh_protocol::stream::MAX_AXES;
 use rsh_protocol::stream::StatusPacket;
 use rsh_protocol::stream::StreamFrame;
@@ -4103,9 +4104,12 @@ impl AppStateCore {
             jitter_ms_p99: stats.jitter_ms_p99,
             output_latency_ms: stats.output_latency_ms,
             e2e_ms: stats.e2e_ms,
-            // F4 (v2.0.21): the Phase 0 PC-side instrumentation —
-            // the loss split is `loss_pct` (PC window) against
-            // `seq_gap` / `tx_fail` (board counters) below.
+            // F4 (v2.0.21): the Phase 0 PC-side instrumentation.
+            // v2.0.22: the loss split is explicit now — `pc_seq_gaps`
+            // (PC-observed gaps) against `seq_gap` / `tx_fail`
+            // (board counters) below — plus the board cycle values
+            // (`max_cycle_us` / `overruns` / `governor`) the
+            // send-rate decision is gated on.
             arrival_gap_ms_p99: stats.arrival_gap_ms_p99,
             arrival_gap_ms_max: stats.arrival_gap_ms_max,
             age_at_output_ms_p99: stats.age_at_output_ms_p99,
@@ -4115,6 +4119,11 @@ impl AppStateCore {
             frames_per_tick_max: stats.frames_per_tick_max,
             seq_gap: snapshot.seq_gap,
             tx_fail: snapshot.tx_fail,
+            max_cycle_us: stats.max_cycle_us,
+            overruns: stats.overruns,
+            governor: stats.governor,
+            pc_seq_gaps: stats.pc_seq_gaps,
+            air_seq_gaps: stats.air_seq_gaps,
             // DS-82: the core does not know the IPC latency — only
             // the daemon's `DaemonApi::diag_stats` fills these in.
             ipc_p50_ms: None,
@@ -7646,6 +7655,13 @@ const STEERING_FULL_LOCK_DEG: f64 = 450.0;
 /// frame instead of blocking the transport).
 const ENGINE_FRAME_CHANNEL_CAPACITY: usize = 256;
 
+/// Capacity of the ping-request channel between the engine and the
+/// forwarder (v2.0.22 C5): the engine issues one request per second
+/// and the forwarder drains it after every stream frame, so 8 is
+/// generous — a full channel drops the newest request, never blocks
+/// the engine loop.
+const PING_REQUEST_CHANNEL_CAPACITY: usize = 8;
+
 /// Commands the state sends the engine supervisor thread.
 #[derive(Clone, Copy, Debug)]
 enum EngineCommand {
@@ -8010,6 +8026,7 @@ fn engine_supervisor_main(
 /// exits only when the engine task ends (stop signalled through its
 /// [`StopHandle`]); a closed command channel alone never ends it —
 /// the engine keeps ticking idle until stopped.
+#[allow(clippy::too_many_lines)]
 async fn engine_supervisor_run(
     state: Arc<AppStateCore>,
     mut cmd_rx: tokio::sync::mpsc::Receiver<EngineCommand>,
@@ -8028,17 +8045,31 @@ async fn engine_supervisor_run(
     // tick; later `set_tuning` calls send through the installed
     // sender.
     let (plan_tx, plan_rx) = tokio::sync::watch::channel(state.build_pipeline_plan());
+    // C5 (v2.0.22): the engine's 1 Hz ping requests go through a
+    // replaceable slot — the engine is built once, but the
+    // forwarder (which owns the request receiver) is rebuilt on
+    // every Connect. The slot starts empty (disconnected); each
+    // Connect installs a fresh request sender, each Disconnect
+    // clears it.
+    let ping_slot: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Sender<PingFrame>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let engine = WheelEngine::new(
         ProcessingPipeline::new(state.build_pipeline_plan()),
         ChannelPacketSource { rx: frame_rx },
         Box::new(sink),
     )
-    .with_plan_receiver(plan_rx);
+    .with_plan_receiver(plan_rx)
+    .with_ping_sender(Box::new(SharedPingSender::new(Arc::clone(&ping_slot))));
     state.set_plan_sender(plan_tx);
     // Status pump (H1 condition 12): the forwarder drains the
     // transport's status channel into this sender after every stream
     // frame, so board loss counters and `btnsEx` reach the engine.
     let status_tx = engine.status_sender();
+    // Ping pump (C5): the forwarder drains the transport's ping
+    // channel into this sender after every stream frame, so replies
+    // reach the engine's ping tracker and Diagnostics "Delay" shows
+    // a real E2E number.
+    let ping_reply_tx = engine.ping_reply_sender();
     let stop = engine.stop_handle();
     state.set_stop_handle(stop);
     // A-02: the engine runs on its own std thread with its own
@@ -8101,16 +8132,36 @@ async fn engine_supervisor_run(
                             "transport {} connecting — engine running",
                             kind.as_str()
                         ));
+                        // C5: a fresh ping-request channel per
+                        // Connect — the old forwarder (aborted
+                        // above) owned the previous receiver, so a
+                        // reused channel would send into a dead
+                        // receiver. Install the sender in the
+                        // engine's slot; the forwarder owns the
+                        // receiver until it is aborted.
+                        let (ping_req_tx, ping_req_rx) =
+                            tokio::sync::mpsc::channel(PING_REQUEST_CHANNEL_CAPACITY);
+                        if let Ok(mut slot) = ping_slot.lock() {
+                            *slot = Some(ping_req_tx);
+                        }
                         forwarder = Some(spawn_forwarder(
                             Arc::clone(&state),
                             kind,
                             frame_tx.clone(),
                             status_tx.clone(),
+                            ping_reply_tx.clone(),
+                            ping_req_rx,
                         ));
                     }
                     Some(EngineCommand::Disconnect) => {
                         if let Some(running) = forwarder.take() {
                             running.abort();
+                        }
+                        // C5: clear the ping slot — the engine's
+                        // requests drop silently until the next
+                        // Connect installs a fresh channel.
+                        if let Ok(mut slot) = ping_slot.lock() {
+                            *slot = None;
                         }
                         // A disconnect ends the session: the gate
                         // closes, so a later reconnect must
@@ -8224,6 +8275,29 @@ trait SessionTransport: PacketSource + ControlTransport {
         None
     }
 
+    /// Send one ping request frame toward the board (v2.0.22 C5).
+    /// Default: unsupported (transports without a ping path keep
+    /// it) — the forwarder logs the failure and moves on; the
+    /// engine re-issues every second.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the ping cannot be sent.
+    fn send_ping(&mut self, frame: &PingFrame) -> impl Future<Output = Result<(), String>> + Send {
+        let _ = frame;
+        async { Err("ping not supported by this transport".to_string()) }
+    }
+
+    /// Non-blocking drain of one queued ping reply (v2.0.22 C5):
+    /// the frame loop drains this after every stream frame — same
+    /// shape as [`Self::try_next_hello`] — so replies reach the
+    /// engine's ping tracker instead of sitting in the transport.
+    /// Default: no reply available (transports without a ping
+    /// channel keep it).
+    fn try_next_ping(&mut self) -> Option<PingFrame> {
+        None
+    }
+
     /// Short transport label for connection log lines (`"wifi"` /
     /// `"usb"` — Phase 0 gate §6.2 format 1/2).
     fn transport_label(&self) -> &'static str {
@@ -8238,6 +8312,24 @@ impl SessionTransport for UdpTransport {
 
     fn try_next_hello(&mut self) -> Option<HelloReply> {
         self.try_next_hello()
+    }
+
+    // `async fn` cannot express this: the trait declares an
+    // `impl Future` return, so the future is built explicitly.
+    #[allow(clippy::manual_async_fn)]
+    fn send_ping(&mut self, frame: &PingFrame) -> impl Future<Output = Result<(), String>> + Send {
+        async move {
+            // Explicit inherent call: the trait method shares the
+            // name with `UdpTransport::send_ping` — the path pins
+            // the inherent one (control-port send), not this method.
+            UdpTransport::send_ping(self, frame)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    fn try_next_ping(&mut self) -> Option<PingFrame> {
+        self.try_next_ping()
     }
 
     fn transport_label(&self) -> &'static str {
@@ -8259,6 +8351,22 @@ impl SessionTransport for SerialTransport {
 
     fn try_next_hello(&mut self) -> Option<HelloReply> {
         self.try_next_hello()
+    }
+
+    // `async fn` cannot express this: the trait declares an
+    // `impl Future` return, so the future is built explicitly.
+    #[allow(clippy::manual_async_fn)]
+    fn send_ping(&mut self, frame: &PingFrame) -> impl Future<Output = Result<(), String>> + Send {
+        async move {
+            // Explicit inherent call — see the UDP impl above.
+            SerialTransport::send_ping(self, frame)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    fn try_next_ping(&mut self) -> Option<PingFrame> {
+        self.try_next_ping()
     }
 
     fn transport_label(&self) -> &'static str {
@@ -9215,6 +9323,8 @@ fn spawn_forwarder(
     kind: TransportKind,
     frame_tx: tokio::sync::mpsc::Sender<StreamFrame>,
     status_tx: tokio::sync::mpsc::Sender<StatusPacket>,
+    ping_reply_tx: tokio::sync::mpsc::Sender<PingFrame>,
+    ping_request_rx: tokio::sync::mpsc::Receiver<PingFrame>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         match kind {
@@ -9227,7 +9337,7 @@ fn spawn_forwarder(
                     .await
                     .unwrap_or_default();
                 let state_for_bind = Arc::clone(&state);
-                forward_with_retry(state, kind, frame_tx, status_tx, move || {
+                forward_with_retry(state, kind, frame_tx, status_tx, ping_reply_tx, ping_request_rx, move || {
                     // C-12: the bind failure is typed and recorded —
                     // never dropped with `.ok()`.
                     match UdpTransport::bind_typed(config) {
@@ -9323,19 +9433,27 @@ fn spawn_forwarder(
             }
             TransportKind::Serial => {
                 let state_for_open = Arc::clone(&state);
-                forward_with_retry(state, kind, frame_tx, status_tx, move || {
-                    let port = detect_board_port()?;
-                    match SerialTransport::open(SerialConfig::new(port)) {
-                        Ok(transport) => Some(transport),
-                        Err(error) => {
-                            state_for_open.note_engine_transport_error(
-                                TransportKind::Serial,
-                                &format!("serial port could not be opened: {error}"),
-                            );
-                            None
+                forward_with_retry(
+                    state,
+                    kind,
+                    frame_tx,
+                    status_tx,
+                    ping_reply_tx,
+                    ping_request_rx,
+                    move || {
+                        let port = detect_board_port()?;
+                        match SerialTransport::open(SerialConfig::new(port)) {
+                            Ok(transport) => Some(transport),
+                            Err(error) => {
+                                state_for_open.note_engine_transport_error(
+                                    TransportKind::Serial,
+                                    &format!("serial port could not be opened: {error}"),
+                                );
+                                None
+                            }
                         }
-                    }
-                })
+                    },
+                )
                 .await;
             }
         }
@@ -9426,6 +9544,8 @@ async fn forward_with_retry<T, F>(
     kind: TransportKind,
     frame_tx: tokio::sync::mpsc::Sender<StreamFrame>,
     status_tx: tokio::sync::mpsc::Sender<StatusPacket>,
+    ping_reply_tx: tokio::sync::mpsc::Sender<PingFrame>,
+    ping_request_rx: tokio::sync::mpsc::Receiver<PingFrame>,
     factory: F,
 ) where
     T: SessionTransport + Send + 'static,
@@ -9436,6 +9556,8 @@ async fn forward_with_retry<T, F>(
         kind,
         frame_tx,
         status_tx,
+        ping_reply_tx,
+        ping_request_rx,
         factory,
         ForwarderRetryPolicy::default_policy(),
     )
@@ -9600,12 +9722,18 @@ async fn forwarder_retry_after_failure(
 // One function: the activation-gate check (C-01/C-02), the BadTag
 // retry (C-13), and the frame loop share the transport + backoff
 // state — splitting them would scatter one loop's invariants.
+// Eight parameters because the forwarder carries the frame, status,
+// and ping channels together (v2.0.22 C5 added the ping pair);
+// bundling them in a struct would hide which channel is which.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 async fn forward_with_retry_with_policy<T, F>(
     state: Arc<AppStateCore>,
     kind: TransportKind,
     frame_tx: tokio::sync::mpsc::Sender<StreamFrame>,
     status_tx: tokio::sync::mpsc::Sender<StatusPacket>,
+    ping_reply_tx: tokio::sync::mpsc::Sender<PingFrame>,
+    mut ping_request_rx: tokio::sync::mpsc::Receiver<PingFrame>,
     factory: F,
     policy: ForwarderRetryPolicy,
 ) where
@@ -9869,6 +9997,23 @@ async fn forward_with_retry_with_policy<T, F>(
             // channel every tick; a stale counter is never fatal).
             while let Some(status) = transport.try_next_status() {
                 let _ = status_tx.try_send(status);
+            }
+            // Ping pump (C5, v2.0.22): same shape as the status
+            // pump — replies reach the engine's ping tracker so
+            // Diagnostics "Delay" shows a real E2E number, and the
+            // engine's 1 Hz requests (queued by the supervisor's
+            // slot into `ping_request_rx`) go out to the board.
+            // A full/closed reply channel drops the reply (the
+            // 500 ms ping timeout covers it); a failed request
+            // send is logged, never fatal — the engine re-issues
+            // every second.
+            while let Some(reply) = transport.try_next_ping() {
+                let _ = ping_reply_tx.try_send(reply);
+            }
+            while let Ok(request) = ping_request_rx.try_recv() {
+                if let Err(error) = transport.send_ping(&request).await {
+                    state.note_engine_detail(format!("ping send failed: {error}"));
+                }
             }
             // v2.0.2 capture plumbing: the frame's raw mV is the
             // capture source (see `note_raw_axes`) — reported for
@@ -11393,27 +11538,29 @@ mod tests {
     fn pedal_ramps_and_combined_pedals_round_trip_to_plan() {
         let (state, _dir) = test_state();
         let _ = activate_first_profile(&state);
-        // Task defaults on a fresh profile (v2.0.21 F7/P2): accel
-        // 100/50, brake press 0 (instant) / release 50, clutch
-        // press 50 / release 300, combined off.
+        // Task defaults on a fresh profile (v2.0.22 C1): accel
+        // 0/0 (instant), brake press 0 (instant) / release 25,
+        // clutch press 50 / release 50, combined off.
         let accel = state.get_tuning("accelerator");
-        assert_eq!(accel.press_ms, Some(100.0));
-        assert_eq!(accel.release_ms, Some(50.0));
+        assert_eq!(accel.press_ms, Some(0.0));
+        assert_eq!(accel.release_ms, Some(0.0));
         assert_eq!(accel.combine_pedals, Some(false));
         assert_eq!(state.get_tuning("brake").press_ms, Some(0.0));
-        assert_eq!(state.get_tuning("brake").release_ms, Some(50.0));
+        assert_eq!(state.get_tuning("brake").release_ms, Some(25.0));
         assert_eq!(state.get_tuning("clutch").press_ms, Some(50.0));
-        assert_eq!(state.get_tuning("clutch").release_ms, Some(300.0));
+        assert_eq!(state.get_tuning("clutch").release_ms, Some(50.0));
         let plan = state.build_pipeline_plan();
-        assert!((plan.accelerator.press_ms - 100.0).abs() < f32::EPSILON);
-        assert!((plan.accelerator.release_ms - 50.0).abs() < f32::EPSILON);
+        assert!((plan.accelerator.press_ms - 0.0).abs() < f32::EPSILON);
+        assert!((plan.accelerator.release_ms - 0.0).abs() < f32::EPSILON);
         assert!((plan.brake.press_ms - 0.0).abs() < f32::EPSILON);
-        assert!((plan.brake.release_ms - 50.0).abs() < f32::EPSILON);
+        assert!((plan.brake.release_ms - 25.0).abs() < f32::EPSILON);
         assert!((plan.clutch.press_ms - 50.0).abs() < f32::EPSILON);
-        assert!((plan.clutch.release_ms - 300.0).abs() < f32::EPSILON);
+        assert!((plan.clutch.release_ms - 50.0).abs() < f32::EPSILON);
         assert!(!plan.combine_pedals);
         // A module with no per-module ramp (steering) keeps the
-        // profile's global ramp (150/100).
+        // profile's global ramp (150/100 — the global is validated
+        // 10..=2000 ms and only feeds ramp-less modules; the pedals
+        // all carry per-module ramps, so it never slows a pedal).
         assert!((plan.steering.press_ms - 150.0).abs() < f32::EPSILON);
         assert!((plan.steering.release_ms - 100.0).abs() < f32::EPSILON);
         // Edit: brake press 200, clutch release 800, combined on —
@@ -12269,11 +12416,15 @@ mod tests {
             max_delay: Duration::from_millis(500),
             max_consecutive_failures: 3,
         };
+        let (ping_reply_tx, _ping_reply_rx) = tokio::sync::mpsc::channel(8);
+        let (_ping_req_tx, ping_request_rx) = tokio::sync::mpsc::channel(8);
         let run = forward_with_retry_with_policy(
             Arc::clone(&state),
             TransportKind::Udp,
             frame_tx,
             status_tx,
+            ping_reply_tx,
+            ping_request_rx,
             || Option::<FakeSessionTransport>::None,
             policy,
         );
@@ -12311,6 +12462,74 @@ mod tests {
             state.forwarder_breaker_open(),
             "connect_session must not clear a tripped breaker"
         );
+    }
+
+    /// C5 (v2.0.22): the forwarder's ping pump — after one stream
+    /// frame, a queued ping reply reaches the engine's reply
+    /// channel and a queued ping request is sent to the board.
+    /// Without the pump, replies sat in the transport and the
+    /// engine never measured E2E (Diagnostics "Delay" stayed "—").
+    #[tokio::test]
+    async fn forwarder_ping_pump_moves_replies_and_requests() {
+        let (state, _dir) = test_state();
+        let (frame_tx, _frame_rx) = tokio::sync::mpsc::channel(8);
+        let (status_tx, _status_rx) = tokio::sync::mpsc::channel(8);
+        let (ping_reply_tx, mut ping_reply_rx) = tokio::sync::mpsc::channel(8);
+        let (ping_req_tx, ping_request_rx) = tokio::sync::mpsc::channel(8);
+        let policy = ForwarderRetryPolicy {
+            base: Duration::from_millis(200),
+            max_delay: Duration::from_millis(500),
+            max_consecutive_failures: 3,
+        };
+        let (mut fake, frame_tx_fake) =
+            FakeSessionTransport::new_with_frame_channel(Some(act_hello()));
+        fake.queue_ping_reply(PingFrame::reply(7, 1000, 1100, 1150));
+        let sent_pings = fake.sent_pings();
+        let mut fake_slot = Some(fake);
+        let run = tokio::spawn(forward_with_retry_with_policy(
+            Arc::clone(&state),
+            TransportKind::Udp,
+            frame_tx,
+            status_tx,
+            ping_reply_tx,
+            ping_request_rx,
+            move || fake_slot.take(),
+            policy,
+        ));
+        // Wait for the gate to open (activation via the fake), then
+        // queue a ping request and drive one stream frame through
+        // the loop — the pump runs after that frame.
+        let mut waited = 0;
+        while !state.session_gate_open() && waited < 200 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        assert!(
+            state.session_gate_open(),
+            "gate must open via the fake transport before the pump can run"
+        );
+        ping_req_tx
+            .send(PingFrame::request(9, 2000))
+            .await
+            .expect("ping request channel open");
+        frame_tx_fake
+            .send(test_stream_frame(0, 3300, &[0; 4]))
+            .await
+            .expect("frame channel open");
+        let reply = tokio::time::timeout(Duration::from_secs(2), ping_reply_rx.recv())
+            .await
+            .expect("pump forwards the reply promptly")
+            .expect("reply channel live");
+        assert_eq!(reply.seq, 7, "the queued reply reached the engine side");
+        let mut waited = 0;
+        while sent_pings.lock().expect("sent pings lock").is_empty() && waited < 200 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        let sent = sent_pings.lock().expect("sent pings lock").clone();
+        assert_eq!(sent.len(), 1, "exactly one request sent: {sent:?}");
+        assert_eq!(sent[0].seq, 9, "the queued request reached the board");
+        run.abort();
     }
 
     /// `cycle_profile` wraps around in both directions and activates
@@ -14220,6 +14439,12 @@ mod tests {
         helo_requests: Vec<u8>,
         never_answer_hello: bool,
         hello_closed: bool,
+        /// Queued ping replies for [`SessionTransport::try_next_ping`]
+        /// (v2.0.22 C5 pump test).
+        ping_replies: VecDeque<PingFrame>,
+        /// Ping requests the forwarder sent, in order (shared:
+        /// survives the transport).
+        sent_pings: Arc<Mutex<Vec<PingFrame>>>,
     }
 
     impl FakeSessionTransport {
@@ -14243,7 +14468,46 @@ mod tests {
                 helo_requests: Vec::new(),
                 never_answer_hello: false,
                 hello_closed: false,
+                ping_replies: VecDeque::new(),
+                sent_pings: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        /// Build a fake transport with a live frame channel (v2.0.22
+        /// C5 pump test): the test keeps the sender and drives
+        /// frames into the forwarder's loop.
+        fn new_with_frame_channel(
+            hello: Option<HelloReply>,
+        ) -> (Self, tokio::sync::mpsc::Sender<StreamFrame>) {
+            let (frame_tx, frame_rx) = tokio::sync::mpsc::channel(16);
+            let (_status_tx, status_rx) = tokio::sync::mpsc::channel(16);
+            (
+                Self {
+                    hello,
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                    board: Arc::new(Mutex::new(FakeBoardConfig::new())),
+                    pending: VecDeque::new(),
+                    frame_rx,
+                    status_rx,
+                    helo_requests: Vec::new(),
+                    never_answer_hello: false,
+                    hello_closed: false,
+                    ping_replies: VecDeque::new(),
+                    sent_pings: Arc::new(Mutex::new(Vec::new())),
+                },
+                frame_tx,
+            )
+        }
+
+        /// Queue one ping reply for the forwarder's pump to drain.
+        fn queue_ping_reply(&mut self, reply: PingFrame) {
+            self.ping_replies.push_back(reply);
+        }
+
+        /// The ping requests the forwarder sent (shared: survives
+        /// the transport).
+        fn sent_pings(&self) -> Arc<Mutex<Vec<PingFrame>>> {
+            Arc::clone(&self.sent_pings)
         }
 
         /// The sent control frames (shared: survives the transport).
@@ -14418,6 +14682,21 @@ mod tests {
         fn request_hello(&mut self, session_flag: u8) -> Result<(), String> {
             self.helo_requests.push(session_flag);
             Ok(())
+        }
+
+        fn try_next_ping(&mut self) -> Option<PingFrame> {
+            self.ping_replies.pop_front()
+        }
+
+        fn send_ping(
+            &mut self,
+            frame: &PingFrame,
+        ) -> impl Future<Output = Result<(), String>> + Send {
+            self.sent_pings
+                .lock()
+                .expect("sent pings lock")
+                .push(*frame);
+            async { Ok(()) }
         }
     }
 
@@ -14690,11 +14969,15 @@ mod tests {
             max_delay: Duration::from_millis(5),
             max_consecutive_failures: 3,
         };
+        let (ping_reply_tx, _ping_reply_rx) = tokio::sync::mpsc::channel(8);
+        let (_ping_req_tx, ping_request_rx) = tokio::sync::mpsc::channel(8);
         let run = forward_with_retry_with_policy(
             Arc::clone(&state),
             TransportKind::Udp,
             frame_tx,
             status_tx,
+            ping_reply_tx,
+            ping_request_rx,
             || Option::<FakeSessionTransport>::None,
             policy,
         );
@@ -14769,11 +15052,15 @@ mod tests {
             ConnectionError::Unreachable,
             "no HELLO reply from the board",
         );
+        let (ping_reply_tx, _ping_reply_rx) = tokio::sync::mpsc::channel(8);
+        let (_ping_req_tx, ping_request_rx) = tokio::sync::mpsc::channel(8);
         let run = forward_with_retry_with_policy(
             Arc::clone(&state),
             TransportKind::Udp,
             frame_tx,
             status_tx,
+            ping_reply_tx,
+            ping_request_rx,
             move || {
                 attempts_for_factory.fetch_add(1, Ordering::SeqCst);
                 // DS-06 factory behaviour for a self-held port:
@@ -14821,11 +15108,15 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let state_for_factory = Arc::clone(&state);
         let attempts_for_factory = Arc::clone(&attempts);
+        let (ping_reply_tx, _ping_reply_rx) = tokio::sync::mpsc::channel(8);
+        let (_ping_req_tx, ping_request_rx) = tokio::sync::mpsc::channel(8);
         let run = forward_with_retry_with_policy(
             Arc::clone(&state),
             TransportKind::Udp,
             frame_tx,
             status_tx,
+            ping_reply_tx,
+            ping_request_rx,
             move || {
                 attempts_for_factory.fetch_add(1, Ordering::SeqCst);
                 state_for_factory.note_session_error_typed(

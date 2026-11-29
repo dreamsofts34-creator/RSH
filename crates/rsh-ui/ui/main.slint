@@ -439,6 +439,17 @@ export component MainWindow inherits Window {
     in-out property <string> diag-loop-rate-text: "—";
     in-out property <string> diag-tx-failures-text: "—";
     in-out property <string> diag-seq-gaps-text: "—";
+    // v2.0.22: board cycle values + PC half of the loss split.
+    in-out property <string> diag-max-cycle-text: "—";
+    in-out property <string> diag-overruns-text: "—";
+    in-out property <string> diag-governor-text: "—";
+    in-out property <string> diag-pc-seq-gaps-text: "—";
+    // v2.0.22 C4: the hidden F4 stats, surfaced, + computed air loss.
+    in-out property <string> diag-arrival-gap-max-text: "—";
+    in-out property <string> diag-output-latency-text: "—";
+    in-out property <string> diag-frames-received-text: "—";
+    in-out property <string> diag-stale-dropped-text: "—";
+    in-out property <string> diag-air-seq-gaps-text: "—";
     in-out property <string> diag-frame-p50-text: "—";
     in-out property <string> diag-frame-p99-text: "—";
     // R2-46: paint-completion p50/p99 (refresh start to Slint
@@ -1296,6 +1307,15 @@ export component MainWindow inherits Window {
         loop-rate-text: diag-loop-rate-text;
         tx-failures-text: diag-tx-failures-text;
         seq-gaps-text: diag-seq-gaps-text;
+        max-cycle-text: diag-max-cycle-text;
+        overruns-text: diag-overruns-text;
+        governor-text: diag-governor-text;
+        pc-seq-gaps-text: diag-pc-seq-gaps-text;
+        arrival-gap-max-text: diag-arrival-gap-max-text;
+        output-latency-text: diag-output-latency-text;
+        frames-received-text: diag-frames-received-text;
+        stale-dropped-text: diag-stale-dropped-text;
+        air-seq-gaps-text: diag-air-seq-gaps-text;
         frame-p50-text: diag-frame-p50-text;
         frame-p99-text: diag-frame-p99-text;
         paint-p50-text: diag-paint-p50-text;

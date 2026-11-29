@@ -41,15 +41,20 @@ pub enum SeqDecision {
 }
 
 /// Tracks stream sequence numbers: dedup, gap counting, reboot rebaseline,
-/// board-side loss counters (`seqGap`/`txFail` from [`StatusPacket`]) and a
-/// sliding-window loss percentage over the last [`LOSS_WINDOW`] packets.
+/// board-side loss counters (`seqGap`/`txFail` from [`StatusPacket`]), the
+/// board-side cycle counters (`overruns`/`maxCycleUs`/governor, v2.0.22 —
+/// the board-rate headroom evidence) and a sliding-window loss percentage
+/// over the last [`LOSS_WINDOW`] packets.
 #[derive(Clone, Debug, Default)]
 pub struct SequenceTracker {
     /// Last accepted sequence, `None` until the first packet.
     last: Option<u16>,
     /// Duplicate packets seen.
     duplicates: u64,
-    /// Sequences skipped (sum of all [`SeqDecision::Gap`] counts).
+    /// Sequences skipped (sum of all [`SeqDecision::Gap`] counts) —
+    /// the PC-side half of the loss split (v2.0.22): gaps the PC
+    /// itself saw in the stream, as opposed to the board-reported
+    /// `board_seq_gap` below.
     gaps: u64,
     /// Packets accepted.
     accepted: u64,
@@ -65,6 +70,20 @@ pub struct SequenceTracker {
     board_tx_fail: u64,
     /// Last board-reported `txFail` value, for delta computation.
     last_board_tx_fail: Option<u16>,
+    /// Board-reported `overruns` accumulated across status packets
+    /// (including across reboots, v2.0.22): sample cycles whose work
+    /// exceeded the send period.
+    board_overruns: u64,
+    /// Last board-reported `overruns` value, for delta computation.
+    last_board_overruns: Option<u16>,
+    /// Latest board-reported `maxCycleUs` (µs, 1 s windowed max —
+    /// the firmware resets it after each status packet, so this is
+    /// always the last second's longest cycle, never a lifetime
+    /// max). `0` until the first status packet.
+    max_cycle_us: u16,
+    /// Latest board-reported governor level (0 = full rate).
+    /// `0` until the first status packet.
+    governor: u8,
     /// Recent outcomes (`true` = lost) for the loss window.
     window: VecDeque<bool>,
     /// Number of `true` entries currently in `window`.
@@ -158,9 +177,11 @@ impl SequenceTracker {
     }
 
     /// Ingest a board status packet's loss counters (`seqGap`/`txFail`,
-    /// cumulative since boot). Deltas are accumulated; a backward jump of
-    /// the board counter is a reboot signature, so the baseline resets and
-    /// the new (post-reboot) value is added instead of a huge wrap delta.
+    /// cumulative since boot) plus its cycle counters (`overruns`,
+    /// cumulative since boot; `maxCycleUs`/`governor`, latest values).
+    /// Deltas are accumulated; a backward jump of the board counter is
+    /// a reboot signature, so the baseline resets and the new
+    /// (post-reboot) value is added instead of a huge wrap delta.
     pub fn ingest_status(&mut self, status: &StatusPacket) {
         self.board_seq_gap = accumulate_board_counter(
             self.board_seq_gap,
@@ -172,6 +193,13 @@ impl SequenceTracker {
             &mut self.last_board_tx_fail,
             status.tx_fail,
         );
+        self.board_overruns = accumulate_board_counter(
+            self.board_overruns,
+            &mut self.last_board_overruns,
+            status.overruns,
+        );
+        self.max_cycle_us = status.max_cycle_us;
+        self.governor = status.governor;
     }
 
     /// Duplicate packets seen so far.
@@ -214,6 +242,27 @@ impl SequenceTracker {
     #[must_use]
     pub fn board_tx_fail(&self) -> u64 {
         self.board_tx_fail
+    }
+
+    /// Board-reported `overruns` accumulated across status packets
+    /// (v2.0.22): sample cycles whose work exceeded the send period.
+    #[must_use]
+    pub fn board_overruns(&self) -> u64 {
+        self.board_overruns
+    }
+
+    /// Latest board-reported `maxCycleUs` in µs (1 s windowed max);
+    /// `0` until the first status packet.
+    #[must_use]
+    pub fn max_cycle_us(&self) -> u16 {
+        self.max_cycle_us
+    }
+
+    /// Latest board-reported governor level (0 = full rate);
+    /// `0` until the first status packet.
+    #[must_use]
+    pub fn governor(&self) -> u8 {
+        self.governor
     }
 
     /// Loss percentage over the last [`LOSS_WINDOW`] packet outcomes
@@ -455,6 +504,44 @@ mod tests {
         tracker.ingest_status(&status(2, 1));
         assert_eq!(tracker.board_seq_gap(), 502);
         assert_eq!(tracker.board_tx_fail(), 21);
+    }
+
+    #[test]
+    fn ingest_status_accumulates_overruns_and_keeps_latest_cycle() {
+        // v2.0.22: `overruns` accumulates like the other board
+        // counters (reboot-safe), while `maxCycleUs` / governor are
+        // latest-wins — the firmware resets maxCycleUs every second,
+        // so each status packet carries the last second's max.
+        let mut tracker = SequenceTracker::new();
+        assert_eq!(tracker.board_overruns(), 0);
+        assert_eq!(tracker.max_cycle_us(), 0);
+        assert_eq!(tracker.governor(), 0);
+        let mut first = status(0, 0);
+        first.overruns = 3;
+        first.max_cycle_us = 2140;
+        first.governor = 0;
+        tracker.ingest_status(&first);
+        assert_eq!(tracker.board_overruns(), 3);
+        assert_eq!(tracker.max_cycle_us(), 2140);
+        assert_eq!(tracker.governor(), 0);
+        let mut second = status(0, 0);
+        second.overruns = 5;
+        second.max_cycle_us = 3500;
+        second.governor = 2;
+        tracker.ingest_status(&second);
+        assert_eq!(tracker.board_overruns(), 5);
+        assert_eq!(tracker.max_cycle_us(), 3500);
+        assert_eq!(tracker.governor(), 2);
+        // Board reboots: overruns restart near 0 — the new value is
+        // added, not a huge wrap delta.
+        let mut rebooted = status(0, 0);
+        rebooted.overruns = 1;
+        rebooted.max_cycle_us = 1800;
+        rebooted.governor = 0;
+        tracker.ingest_status(&rebooted);
+        assert_eq!(tracker.board_overruns(), 6);
+        assert_eq!(tracker.max_cycle_us(), 1800);
+        assert_eq!(tracker.governor(), 0);
     }
 
     #[test]

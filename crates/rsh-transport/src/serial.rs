@@ -481,16 +481,38 @@ impl SerialTransport {
     /// kind-5 frame. The ping client drives this; the reply arrives
     /// on [`Self::next_ping`].
     ///
+    /// M5 (like `send_control`): the blocking serial write runs on
+    /// a `spawn_blocking` thread — never on the async task that
+    /// called this, so a 1 Hz ping can never stall the forwarder's
+    /// frame loop.
+    ///
     /// # Errors
     ///
     /// Returns [`TransportError::Io`] when the frame cannot be
     /// encoded or written.
-    pub fn send_ping(&self, frame: &PingFrame) -> Result<(), TransportError> {
-        write_frame_to(
-            &self.port,
-            &self.counters,
-            &SerialFrame::new(SerialKind::Ping, frame.encode().to_vec()),
-        )
+    pub fn send_ping(
+        &self,
+        frame: &PingFrame,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        let port = Arc::clone(&self.port);
+        let counters = Arc::clone(&self.counters);
+        let frame = *frame;
+        async move {
+            tokio::task::spawn_blocking(move || {
+                write_frame_to(
+                    &port,
+                    &counters,
+                    &SerialFrame::new(SerialKind::Ping, frame.encode().to_vec()),
+                )
+            })
+            .await
+            .map_err(|_| {
+                TransportError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "serial ping write task was cancelled",
+                ))
+            })?
+        }
     }
 
     /// Await the next HELLO reply. Returns [`None`] once the transport
@@ -516,6 +538,14 @@ impl SerialTransport {
     /// is shut down.
     pub fn next_ping(&mut self) -> impl Future<Output = Option<PingFrame>> + Send {
         self.ping_rx.recv()
+    }
+
+    /// Non-blocking drain of one queued ping reply (v2.0.22 C5): the
+    /// forwarder's frame loop drains this after every stream frame —
+    /// same shape as [`Self::try_next_hello`] — so replies reach the
+    /// engine's ping tracker instead of sitting in this channel.
+    pub fn try_next_ping(&mut self) -> Option<PingFrame> {
+        self.ping_rx.try_recv().ok()
     }
 }
 
