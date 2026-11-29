@@ -386,7 +386,7 @@ int main() {
   CHECK(rsh_crc16_ccitt(pkt, 16) == (uint16_t)(pkt[16] | (pkt[17] << 8)));
 
   // 5) Debouncer — TIME-based (F12): raw 10 ms stable rahe to hi state badle.
-  // Sample-count wala tareeqa khatam: governor level ke saath cycle 5->10 ms
+  // Sample-count wala tareeqa khatam: governor level ke saath cycle 4->10 ms
   // hota hai, "2 samples" ka matlab badal jata tha.
   {
     Debouncer d;   // debounceMs = DEBOUNCE_MS = 10
@@ -613,7 +613,7 @@ int main() {
     CHECK(rsh_mv_should_restore(8 * 1500, 8) == true);       // mV wapas aa gaye
     CHECK(rsh_mv_should_restore(0, 8) == false);
     CHECK(rsh_mv_should_restore(8 * 10, 8) == false);        // sirf noise
-    // Button mode: sirf har 20th cycle diagnostic read (10 Hz @ 200 Hz).
+    // Button mode: sirf har 20th cycle diagnostic read (12.5 Hz @ 250 Hz).
     CHECK(rsh_pedal_should_read(false, 0) == true);
     CHECK(rsh_pedal_should_read(false, 1) == false);
     CHECK(rsh_pedal_should_read(false, 19) == false);
@@ -626,12 +626,14 @@ int main() {
   // 100 pps fallback. F6: level-0 samples aadhe (8 steer / 4 pedal) aur
   // step-up ke liye 2 LAGATAR kharab windows chahiye (ek transient
   // spike governor ko 100 Hz par nahi girata).
+  // C2 (v2.0.22): base period 4 ms / 250 Hz — gate max_cycle_us <
+  // 3.5 ms (board status packet); level 3 ab bhi 10 ms / 100 pps hai.
   // Recovery: <=1 overrun wali window bhi goodWindows gine (F5 fix — pehle
   // 1 overrun bhi goodWindows reset kar deta tha, recovery kabhi nahi hoti thi).
   {
     SampleGovernor g;
     CHECK(g.level == 0 && g.steerSamples() == 8 && g.pedalSamples() == 4);
-    CHECK(g.sendPeriodUs() == 5000 && g.fallback100pps() == false);
+    CHECK(g.sendPeriodUs() == 4000 && g.fallback100pps() == false);
     g.update(3);                       // ek kharab window — step up NAHI (F6)
     CHECK(g.level == 0);
     g.update(3);                       // doosri lagatar kharab window — neeche
@@ -657,7 +659,7 @@ int main() {
     CHECK(g.level == 1);
     for (int i = 0; i < 5; i++) g.update(1);
     CHECK(g.level == 0);
-    CHECK(g.sendPeriodUs() == 5000 && g.fallback100pps() == false);
+    CHECK(g.sendPeriodUs() == 4000 && g.fallback100pps() == false);
   }
 
   // 10) Protocol v2.1 (WP3: T1 golden, T2 negative, T3 status field-level).

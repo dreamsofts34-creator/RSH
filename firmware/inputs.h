@@ -9,8 +9,8 @@
 
 // Button debouncer — TIME-based (F12): state tab badalta hai jab raw value
 // lagataar DEBOUNCE_MS tak nayi value par rahe. Sample-count wala tareeqa
-// khatam: cycle time governor level ke saath badalta hai (5 ms -> 10 ms),
-// is liye "2 samples" kabhi 10 ms, kabhi 20 ms hota tha.
+// khatam: cycle time governor level ke saath badalta hai (4 ms -> 10 ms),
+// is liye "2 samples" kabhi 8 ms, kabhi 20 ms hota tha.
 struct Debouncer {
   bool state = false;            // debounced state (true = pressed)
   bool pendingValue = false;     // nayi value jis ka intezar hai
@@ -124,9 +124,9 @@ static inline uint16_t rsh_trimmed_mean(const uint16_t *v, uint8_t n, uint8_t tr
 
 // Adaptive sampling governor: har window (2 s) ke overruns dekh kar
 // samples ki tadaad khud adjust hoti hai — board sust nikle to raftar
-// (200/sec) bachane ke liye samples kam, halat theek hon to wapas zyada.
+// (250/sec) bachane ke liye samples kam, halat theek hon to wapas zyada.
 // Levels (D16; v2.0.21 F6 — level-0 samples aadhe, warna per-cycle ADC
-// cost 5 ms budget ke qareeb rehta hai aur governor 100 Hz par oscillate
+// cost 4 ms budget ke qareeb rehta hai aur governor 100 Hz par oscillate
 // karta hai): 0 = (8 steer, 4 pedal), 1 = (6, 4), 2 = (4, 4),
 //               3 = (4, 4) + 100 pps fallback (SEND_PERIOD 10 ms).
 // Step-up (v2.0.21 F6): ek kharab window (>2 overruns) level NAHI
@@ -166,9 +166,13 @@ struct SampleGovernor {
   uint8_t pedalSamples() const {
     return 4;  // F6: har level par 4 (level 0 pehle 8 tha)
   }
-  // Level 3 par loop 100 packets/sec par gir jata hai (D16) — 200 Hz
+  // Level 3 par loop 100 packets/sec par gir jata hai (D16) — 250 Hz
   // zabardasti rakhne se overrun storm hota hai; raftar bachana behtar hai.
-  uint32_t sendPeriodUs() const { return level >= 3 ? 10000u : 5000u; }
+  // C2 (v2.0.22): 4 ms / 250 Hz — gate max_cycle_us < 3.5 ms (status
+  // packet, 1 s windowed max). Cycle 2.3-3.2 ms (audit §3) to headroom
+  // 0.8-1.7 ms; us se zyada ho to governor upar step karta hai (neeche
+  // update()) — 4 ms kabhi zabardasti nahi rakha jata, 10 ms fallback hai.
+  uint32_t sendPeriodUs() const { return level >= 3 ? 10000u : 4000u; }
   bool fallback100pps() const { return level >= 3; }
 };
 
@@ -256,8 +260,8 @@ static inline bool rsh_mv_should_restore(uint32_t mvSum, uint8_t n) {
 }
 
 // ---- Pedal analog button mode (F7 / D14) ------------------------------------
-// Button mode mein analog read skip hota hai — sirf har 20th cycle (10 Hz
-// @ 200 Hz) ek diagnostic read hota hai, baqi cycles mein pichli value.
+// Button mode mein analog read skip hota hai — sirf har 20th cycle (12.5 Hz
+// @ 250 Hz) ek diagnostic read hota hai, baqi cycles mein pichli value.
 static inline bool rsh_pedal_should_read(bool analogMode, uint32_t cycle) {
   return analogMode || (cycle % 20) == 0;
 }

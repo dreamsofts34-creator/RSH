@@ -58,7 +58,7 @@
                             // tumhare board par ulti chale to 1 kar do
 
 // ---------- Sampling / bhejna ----------
-#define SEND_PERIOD_US   5000   // 200 packets/sec (governor level 3 par 10000 — 100 pps)
+#define SEND_PERIOD_US   4000   // 250 packets/sec (governor level 3 par 10000 — 100 pps)
 #define STEER_SAMPLES    16     // buffer ka size (max) — asal tadaad adaptive
 #define PEDAL_SAMPLES    8      // governor decide karta hai (16/12/8/4, 8/6/4/4)
 #define DEBOUNCE_MS      10     // time-based debounce (F12): raw 10 ms stable = state change
@@ -92,8 +92,8 @@
 
 // ---------- Wired USB-serial transport (Phase G, D26 / OPEN-20) ----------
 // ESP32 DevKit V1 par native USB NAHI — USB-serial = CP2102 USB-UART
-// bridge (Serial). Baud 921600 (serial_transport.h: 115200 par 200 Hz
-// stream + overhead ~78% utilization — headroom nahi; 921600 par ~10%).
+// bridge (Serial). Baud 921600 (serial_transport.h: 115200 par 250 Hz
+// stream + overhead ~98% utilization — headroom nahi; 921600 par ~12%).
 // RSH_WIRED_SERIAL 1 ho to Serial transport hai (debug prints band —
 // Serial par sirf "RSHS" frames jate hain); 0 ho to purana behaviour
 // (Serial sirf RSH_DEBUG 1 par 115200 debug log).
@@ -102,7 +102,7 @@
 
 // ---------- Sampling task (F-06, v4.0.2) ----------
 // 1 = sampling+packet-build dedicated FreeRTOS task (core 1,
-// loop task se zyada priority, vTaskDelayUntil 5 ms); SEND loop task
+// loop task se zyada priority, vTaskDelayUntil 4 ms); SEND loop task
 // mein rehta hai (WiFiUDP thread-safe nahi — sample_task.h dekho).
 // Task create fail ho to legacy in-loop sampling wapas (rsh.ino).
 // 0 = purana behaviour (sab kuch cooperative loop() mein).
